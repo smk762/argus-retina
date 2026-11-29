@@ -52,7 +52,11 @@ dev = [
 ]
 
 [project.urls]
+Homepage = "https://dragonhound.dev/packages/retina/"
+Documentation = "https://docs.dragonhound.dev/packages/retina/"
 Repository = "https://github.com/smk762/argus-retina"
+Issues = "https://github.com/smk762/argus-retina/issues"
+Changelog = "https://github.com/smk762/argus-retina/blob/dev/CHANGELOG.md"
 
 [tool.hatch.version]
 source = "vcs"

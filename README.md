@@ -1,5 +1,8 @@
 # argus-retina
 
+[![dragonhound.dev](https://img.shields.io/badge/dragonhound.dev-argus--retina-1d5f74)](https://dragonhound.dev/packages/retina/)
+[![Docs](https://img.shields.io/badge/docs-docs.dragonhound.dev-2a4a7a)](https://docs.dragonhound.dev/packages/retina/)
+
 The Argus suite's shared detector servers. Each server is a small, stateless model: an image (or text) goes in, and scores, detections, a policy verdict or a signed manifest come out. Each model ships as its own container image, and all of them speak one HTTP contract. Retina only senses. The calling stages own the thresholds and verdicts.
 
 Part of the [Argus suite](https://github.com/smk762/argus-cortex/blob/dev/SUITE.md). Design: [argus-cortex#88](https://github.com/smk762/argus-cortex/issues/88). First job: [argus-cortex#79](https://github.com/smk762/argus-cortex/issues/79), one shared NudeNet 640m instead of a copy in every repo.
