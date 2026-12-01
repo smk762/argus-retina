@@ -15,6 +15,9 @@ used, because argus-iris and ``NudeNetClient.info()`` read the body while the mo
 
 The model loads on a background thread at startup, so ``/health`` answers ``loading`` (then ``cpu`` or ``gpu``, or
 ``error``) instead of the port staying closed. ``/infer`` answers 503 until it is loaded. One inference runs at a time.
+Calls waiting for it are served by ``X-Argus-Priority`` (cortex's ``PRIORITY_CLASSES``, ``realtime`` first), in arrival
+order within a class; none is pre-empted once it starts. No header is ``interactive``; an unknown class is a 400.
+``/health``'s ``queued`` counts the waiting calls per class.
 
 An image that holds VRAM (``Resident(..., device="gpu")``) also serves argus-cortex's resident admin routes,
 ``POST /admin/unload``, ``/admin/evict`` and ``/admin/wake``, behind ``Authorization: Bearer $ARGUS_ADMIN_TOKEN``
@@ -27,6 +30,8 @@ Moved from argus-cull's ``sidecar-common/sidecar.py`` (argus-cortex#88).
 
 from __future__ import annotations
 
+import heapq
+import itertools
 import logging
 import os
 import threading
@@ -35,7 +40,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from typing import Any, Literal
 
-from argus_cortex.gpu_wire import RESIDENT_VERSION
+from argus_cortex.gpu_wire import PRIORITY_CLASSES, RESIDENT_VERSION
 from argus_cortex.service import DependencyCheck, install_health
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -99,6 +104,76 @@ class _Entered:
 
     def __exit__(self, *exc_info: Any) -> Any:
         return self._cm.__exit__(*exc_info)
+
+
+PRIORITY_HEADER = "X-Argus-Priority"
+DEFAULT_PRIORITY = "interactive"  # a caller that sends no header, as images/ocr/gpu-tenant.yaml declares
+
+
+class PriorityLock:
+    """A lock whose waiters get it highest priority class first (``PRIORITY_CLASSES``), in arrival order within one.
+
+    The holder is never pre-empted. ``acquire(blocking=False)`` succeeds only when nothing holds or waits for it.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._held = False
+        self._waiting: list[tuple[int, int, str]] = []  # a heap of (rank, arrival, class)
+        self._arrival = itertools.count()
+
+    def acquire(self, priority: str = DEFAULT_PRIORITY, blocking: bool = True) -> bool:
+        rank = PRIORITY_CLASSES.index(priority)  # ValueError for an unknown class
+        with self._cond:
+            if not self._held and not self._waiting:
+                self._held = True
+                return True
+            if not blocking:
+                return False
+            ticket = (rank, next(self._arrival), priority)
+            heapq.heappush(self._waiting, ticket)
+            try:
+                while self._held or self._waiting[0] != ticket:
+                    self._cond.wait()
+            except BaseException:
+                self._waiting.remove(ticket)
+                heapq.heapify(self._waiting)
+                self._cond.notify_all()  # the head may have changed
+                raise
+            heapq.heappop(self._waiting)
+            self._held = True
+            return True
+
+    def release(self) -> None:
+        with self._cond:
+            if not self._held:
+                raise RuntimeError("release of an unheld PriorityLock")
+            self._held = False
+            self._cond.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.release()
+
+    def waiting(self) -> dict[str, int]:
+        """How many calls wait in each class, every class named."""
+        with self._cond:
+            counts = dict.fromkeys(PRIORITY_CLASSES, 0)
+            for _rank, _arrival, priority in self._waiting:
+                counts[priority] += 1
+            return counts
+
+
+def request_priority(request: Request) -> str:
+    """The caller's ``X-Argus-Priority``: ``interactive`` when absent or blank, a 400 when not a known class."""
+    raw = request.headers.get(PRIORITY_HEADER, "").strip().lower()
+    if not raw:
+        return DEFAULT_PRIORITY
+    if raw not in PRIORITY_CLASSES:
+        raise HTTPException(status_code=400, detail=f"{PRIORITY_HEADER} must be one of {', '.join(PRIORITY_CLASSES)}")
+    return raw
 
 
 class Busy(RuntimeError):
@@ -185,7 +260,7 @@ class Resident:
         self._model: Any = None
         self.state: State = "unloaded"
         self.error = ""
-        self._lock = threading.Lock()  # one inference, or one unload, at a time
+        self._lock = PriorityLock()  # one inference, or one unload, at a time; waiters by priority class
         self._load_lock = threading.Lock()  # one load at a time
         self._busy = 0
         self._busy_lock = threading.Lock()
@@ -240,18 +315,23 @@ class Resident:
         t.start()
         return t
 
-    def run(self, work: Callable[[Any], Any]) -> Any:
+    def run(self, work: Callable[[Any], Any], priority: str = DEFAULT_PRIORITY) -> Any:
         """``work(model)``, one call at a time. A GPU model unloaded by an admin loads again first.
+
+        Waiting calls start highest *priority* class first, in arrival order within a class.
 
         Raises ``NotReady`` while the model is loading or failed to load, or when a GPU lease can't be had. A refused
         lease keeps its reason, and a model that is not loaded stays ``unloaded``, so ``/health`` says why. A GPU model
         that failed to load tries again on each request (a lease or out-of-memory failure passes once argus-iris makes
         room); a CPU one does not.
         """
+        if priority not in PRIORITY_CLASSES:
+            raise ValueError(f"unknown priority class {priority!r}")
         with self._busy_lock:
             self._busy += 1
         try:
-            with self._lock:
+            self._lock.acquire(priority)
+            try:
                 entered = False
                 try:
                     with self._leased():
@@ -273,13 +353,15 @@ class Resident:
                         if self._model is None and self.state != "error":
                             self.state = "unloaded"
                     raise
+            finally:
+                self._lock.release()
         finally:
             with self._busy_lock:
                 self._busy -= 1
                 self._last_done = time.monotonic()
 
-    def detect(self, images: list[bytes]) -> list[list[dict[str, Any]]]:
-        return self.run(lambda detect: detect(images))
+    def detect(self, images: list[bytes], priority: str = DEFAULT_PRIORITY) -> list[list[dict[str, Any]]]:
+        return self.run(lambda detect: detect(images), priority)
 
     @property
     def accepting(self) -> bool:
@@ -353,6 +435,7 @@ class Resident:
             "model_state": self.state,
             "busy": busy,
             "idle_s": idle,
+            "queued": self._lock.waiting(),
             "detector": self.name,
             "device": self.device,
             **self.info,
@@ -448,12 +531,13 @@ def create_app(
         async def infer_route(request: Request) -> dict[str, Any]:
             if not resident.accepting:
                 raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
+            priority = request_priority(request)
             async with request.form() as form:  # closes the spooled upload files
                 images = await form_images(form)
             if not images:
                 raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")
             try:
-                prediction = await run_in_threadpool(resident.detect, images)
+                prediction = await run_in_threadpool(resident.detect, images, priority)
             except UnreadableImage as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             except NotReady as exc:

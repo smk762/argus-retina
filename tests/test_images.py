@@ -195,7 +195,7 @@ def test_a_gpu_image_ships_its_manifest_where_cortex_finds_it(image):
     """argus-cortex (from 0.15) reads /app/gpu-tenant.yaml with no ARGUS_GPU_TENANT_MANIFEST, and registers at startup."""
     text = (ROOT / "images" / image / "Dockerfile").read_text()
     assert f"COPY images/{image}/gpu-tenant.yaml /app/gpu-tenant.yaml" in text
-    assert "argus-cortex[remote,gpu,yaml]==0.16." in (ROOT / "images" / image / "requirements.txt").read_text()
+    assert "argus-cortex[remote,gpu,yaml]==0.18." in (ROOT / "images" / image / "requirements.txt").read_text()
 
 
 def test_the_faces_image_bakes_in_no_weights_and_runs_on_the_gpu():
@@ -264,6 +264,18 @@ def test_every_image_installs_cortex_for_the_health_route():
     import tomllib
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    assert "argus-cortex>=0.16,<0.17" in project["optional-dependencies"]["server"]
+    assert "argus-cortex>=0.18,<0.19" in project["optional-dependencies"]["server"]
     for image in ALL_IMAGES:
         assert '".[server]"' in (ROOT / "images" / image / "Dockerfile").read_text(), image
+
+
+def test_the_gpu_images_mount_the_suite_file_directory_readable_by_its_group():
+    """ADR-0009: the directory (so a replaced file arrives and a host without it starts), read-only, gid 8120."""
+    from argus_cortex.settings import SUITE_GID
+
+    services = _compose()
+    for name in ("singguard", "faces"):
+        svc = services[name]
+        assert "/etc/argus:/etc/argus:ro" in svc["volumes"], name
+        assert str(SUITE_GID) in [str(g) for g in svc["group_add"]], name
+        assert not any("suite.env" in str(v) for v in svc["volumes"]), name  # never the file itself
