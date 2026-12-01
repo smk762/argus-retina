@@ -370,6 +370,10 @@ resident = Resident(
     lease=lease,
 )
 configure_logging()
+# huggingface_hub reads HF_TOKEN from os.environ, not through argus_cortex.settings: copy it in from the suite file
+# (only where the container's environment leaves it unset) before the first load fetches the weights.
+SUITE_APPLIED = ("HF_TOKEN",)
+settings.apply(SUITE_APPLIED)
 # The suite file behind the environment, as cortex reads the same ARGUS_GPU_* settings (argus_cortex.settings).
 if (_lock_problem := lock_warning(settings.environ)) is not None:
     resident.log.warning("%s", _lock_problem)

@@ -164,8 +164,8 @@ def test_health_is_also_cortex_service_health_and_keeps_every_field_it_had(monke
     # Everything Resident.health() answered before is still there, unchanged.
     assert {k: body[k] for k in r.health() if k != "idle_s"} == {k: v for k, v in r.health().items() if k != "idle_s"}
     assert set(r.health()) == {
-        "resident_version", "model_state", "busy", "idle_s", "detector", "device", "model", "resolution", "version",
-        "commit",
+        "resident_version", "model_state", "busy", "idle_s", "queued", "detector", "device", "model", "resolution",
+        "version", "commit",
     }  # fmt: skip
     assert resp.headers["cache-control"] == "no-store"
 
@@ -747,3 +747,110 @@ def test_a_coordinator_that_cannot_be_built_does_not_stop_the_server():
 
     with _gpu_app(broken) as c:
         assert c.get("/health").status_code == 200
+
+
+# --- X-Argus-Priority: waiting calls are served by class, in arrival order within one --------------------------------
+
+
+def _held_resident():
+    """A loaded resident whose first call blocks until released, recording the order calls run in."""
+    order: list[bytes] = []
+    started, release = threading.Event(), threading.Event()
+
+    def load():
+        def detect_all(images):
+            order.append(images[0])
+            if images[0] == b"first":
+                started.set()
+                release.wait(5)
+            return [[] for _ in images]
+
+        return detect_all
+
+    _, r = client(load)
+    r.load()
+    return r, order, started, release
+
+
+def _queue(r: Resident, label: bytes, priority: str) -> threading.Thread:
+    """Start a call and wait until it is queued behind the running one."""
+    before = sum(r._lock.waiting().values())
+    t = threading.Thread(target=r.detect, args=([label], priority))
+    t.start()
+    deadline = time.monotonic() + 5
+    while sum(r._lock.waiting().values()) == before and time.monotonic() < deadline:
+        time.sleep(0.001)
+    return t
+
+
+def test_an_interactive_call_overtakes_queued_batch_calls_and_each_class_keeps_arrival_order():
+    r, order, started, release = _held_resident()
+    first = threading.Thread(target=r.detect, args=([b"first"], "batch"))
+    first.start()
+    assert started.wait(5)
+    waiting = [
+        _queue(r, b"b1", "batch"),
+        _queue(r, b"b2", "batch"),
+        _queue(r, b"bg", "background"),
+        _queue(r, b"i1", "interactive"),
+        _queue(r, b"i2", "interactive"),
+        _queue(r, b"rt", "realtime"),
+    ]
+    assert r.health()["queued"] == {"realtime": 1, "interactive": 2, "batch": 2, "background": 1}
+    assert order == [b"first"]  # the running call is never pre-empted
+    release.set()
+    for t in [first, *waiting]:
+        t.join(5)
+        assert not t.is_alive()
+    assert order == [b"first", b"rt", b"i1", b"i2", b"b1", b"b2", b"bg"]
+    assert r.health()["queued"] == {"realtime": 0, "interactive": 0, "batch": 0, "background": 0}
+
+
+def test_a_resident_refuses_an_unknown_priority_class():
+    _, r = client(fake_loader([]))
+    r.load()
+    with pytest.raises(ValueError):
+        r.detect([png()], "urgent")
+
+
+def test_a_waiter_that_gives_up_leaves_the_queue_and_the_next_one_runs():
+    lock = sidecar.PriorityLock()
+    assert lock.acquire("batch")
+    assert lock.acquire("interactive", blocking=False) is False  # held: unload and wake see Busy
+    got: list[str] = []
+
+    def wait(priority: str) -> None:
+        lock.acquire(priority)
+        got.append(priority)
+        lock.release()
+
+    t = threading.Thread(target=wait, args=("batch",))
+    t.start()
+    while lock.waiting()["batch"] == 0:
+        time.sleep(0.001)
+    assert lock.acquire("realtime", blocking=False) is False  # someone waits: no barging in
+    lock.release()
+    t.join(5)
+    assert got == ["batch"] and lock.waiting()["batch"] == 0
+    with pytest.raises(RuntimeError):
+        lock.release()
+
+
+@pytest.mark.parametrize(("header", "expected"), [(None, "interactive"), ("", "interactive"), (" Batch ", "batch")])
+def test_infer_reads_the_priority_header(header, expected, monkeypatch):
+    c, r = client(fake_loader([]))
+    r.load()
+    seen: list[str] = []
+    real = r.detect
+    monkeypatch.setattr(r, "detect", lambda images, priority: seen.append(priority) or real(images, priority))
+    headers = {} if header is None else {sidecar.PRIORITY_HEADER: header}
+    resp = c.post("/infer", files=[("f1", ("a.png", png(), "image/png"))], headers=headers)
+    assert resp.status_code == 200 and seen == [expected]
+
+
+def test_infer_refuses_an_unknown_priority_with_a_400():
+    calls: list[int] = []
+    c, r = client(fake_loader(calls))
+    r.load()
+    resp = c.post("/infer", files=[("f1", ("a.png", png(), "image/png"))], headers={sidecar.PRIORITY_HEADER: "urgent"})
+    assert resp.status_code == 400 and "interactive" in resp.json()["detail"] and calls == []
