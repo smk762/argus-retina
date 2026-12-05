@@ -191,6 +191,18 @@ def test_faces_is_an_evictable_gpu_tenant_at_the_measured_footprint():
 
 
 @pytest.mark.parametrize("image", ["singguard", "faces"])
+def test_a_gpu_manifest_names_only_routes_its_server_serves(image):
+    """argus-iris calls these paths: one the app doesn't register would be a 404 on every health, unload or warm."""
+    import importlib
+
+    app = importlib.import_module(f"argus_retina.{image}").app
+    served = {route.path for route in app.routes if "POST" in route.methods or "GET" in route.methods}
+    (res,) = load_tenant_manifest(ROOT / "images" / image / "gpu-tenant.yaml").residents
+    declared = {res.health_path, res.unload_path, res.warm_path, res.evict_path} - {None}
+    assert declared and declared <= served
+
+
+@pytest.mark.parametrize("image", ["singguard", "faces"])
 def test_a_gpu_image_ships_its_manifest_where_cortex_finds_it(image):
     """argus-cortex (from 0.15) reads /app/gpu-tenant.yaml with no ARGUS_GPU_TENANT_MANIFEST, and registers at startup."""
     text = (ROOT / "images" / image / "Dockerfile").read_text()
