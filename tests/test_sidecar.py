@@ -854,3 +854,15 @@ def test_infer_refuses_an_unknown_priority_with_a_400():
     r.load()
     resp = c.post("/infer", files=[("f1", ("a.png", png(), "image/png"))], headers={sidecar.PRIORITY_HEADER: "urgent"})
     assert resp.status_code == 400 and "interactive" in resp.json()["detail"] and calls == []
+
+
+@pytest.mark.parametrize("port", ["", "0", "65536", "80/x", "1@evil", "８０"])
+def test_the_healthcheck_takes_only_a_port_number_from_the_environment(port, monkeypatch):
+    from argus_retina import healthcheck
+
+    def urlopen(*a, **k):
+        raise AssertionError("opened a URL")
+
+    monkeypatch.setenv("PORT", port)
+    monkeypatch.setattr(healthcheck.urllib.request, "urlopen", urlopen)
+    assert healthcheck.main() == 1

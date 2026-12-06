@@ -14,6 +14,8 @@ import urllib.request
 
 def main() -> int:
     port = os.environ.get("PORT", "8080")
+    if not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
+        return 1  # only a port number reaches the URL: its scheme and host are fixed
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
             body = json.load(resp)
