@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -877,3 +878,95 @@ def test_the_healthcheck_takes_only_a_port_number_from_the_environment(port, mon
     monkeypatch.setenv("PORT", port)
     monkeypatch.setattr(healthcheck.urllib.request, "urlopen", urlopen)
     assert healthcheck.main() == 1
+
+
+# --- /infer takes its place in line before a worker thread -----------------------------------------------------------
+
+
+def test_the_async_gate_serves_by_class_then_arrival_and_drops_a_cancelled_waiter():
+    async def scenario() -> list[str]:
+        gate, got = sidecar.AsyncPriorityGate(), []
+        await gate.acquire("batch")
+
+        async def wait(label: str, priority: str) -> None:
+            await gate.acquire(priority)
+            got.append(label)
+            gate.release()
+
+        tasks = [asyncio.create_task(wait(label, p)) for label, p in [("b1", "batch"), ("i1", "interactive")]]
+        cancelled = asyncio.create_task(wait("gone", "realtime"))
+        tasks.append(asyncio.create_task(wait("b2", "batch")))
+        await asyncio.sleep(0)
+        assert gate.waiting() == {"realtime": 1, "interactive": 1, "batch": 2, "background": 0}
+        cancelled.cancel()
+        await asyncio.sleep(0)
+        assert gate.waiting()["realtime"] == 0
+        gate.release()
+        await asyncio.gather(*tasks)
+        with pytest.raises(RuntimeError):
+            gate.release()
+        return got
+
+    assert asyncio.run(scenario()) == ["i1", "b1", "b2"]
+
+
+def test_an_interactive_infer_overtakes_batch_calls_that_outnumber_the_worker_threads():
+    """Queued /infer calls used to wait for the lock inside a worker thread, handed out first come, first served: with
+    every thread taken by a waiting batch call, an interactive one waited behind them (release review of v0.4.0)."""
+    order: list[bytes] = []
+    release = threading.Event()
+
+    def load():
+        def detect_all(images):
+            order.append(images[0])
+            if images[0] == b"first":
+                release.wait(5)
+            return [[] for _ in images]
+
+        return detect_all
+
+    r = Resident("NudeNet", load, {"model": "m"})
+    r.load()
+    app = create_app(r, load=False)
+
+    async def scenario() -> None:
+        import anyio.to_thread
+        import httpx
+
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 2  # this loop's threadpool: two threads
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://retina") as c:
+
+            def post(label: bytes, priority: str):
+                files = [("f1", ("a.png", label, "image/png"))]
+                return asyncio.create_task(c.post("/infer", files=files, headers={sidecar.PRIORITY_HEADER: priority}))
+
+            async def until(cond) -> None:
+                for _ in range(500):
+                    if cond():
+                        return
+                    await asyncio.sleep(0.01)
+                raise AssertionError("timed out")
+
+            calls = [post(b"first", "batch")]
+            await until(lambda: order == [b"first"])
+            calls += [post(b"b%d" % i, "batch") for i in range(4)]
+            await until(lambda: r.health()["queued"]["batch"] == 4)
+            calls.append(post(b"interactive", "interactive"))
+            await until(lambda: r.health()["queued"]["interactive"] == 1)
+            release.set()
+            assert all(resp.status_code == 200 for resp in await asyncio.gather(*calls))
+
+    asyncio.run(scenario())
+    assert order == [b"first", b"interactive", b"b0", b"b1", b"b2", b"b3"]
+
+
+def test_a_refused_startup_lease_keeps_the_reason_a_request_s_load_failed():
+    r = Resident("Guard", lambda: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")), {}, device="gpu")
+
+    def lease():
+        r.load()  # a request's own load fails while the startup thread waits for its lease
+        raise TimeoutError("broker queue full")
+
+    r._lease = lease
+    r.load_leased()
+    assert r.state == "error" and "CUDA out of memory" in r.error
