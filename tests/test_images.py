@@ -190,24 +190,58 @@ def test_faces_is_an_evictable_gpu_tenant_at_the_measured_footprint():
     assert (res.container, res.base_url) == ("faces", None)
 
 
+def gpu_app(image: str):
+    """The GPU image's app, by a literal import each: nothing is imported by a name built at runtime."""
+    if image == "singguard":
+        from argus_retina.singguard import app
+    elif image == "faces":
+        from argus_retina.faces import app
+    else:
+        raise AssertionError(f"not a GPU image: {image}")
+    return app
+
+
 @pytest.mark.parametrize("image", ["singguard", "faces"])
 def test_a_gpu_manifest_names_only_routes_its_server_serves(image):
-    """argus-iris calls these paths: one the app doesn't register would be a 404 on every health, unload or warm."""
-    import importlib
+    """argus-iris calls these paths: one the app doesn't serve with that method is a 404 or 405 on every call.
 
-    app = importlib.import_module(f"argus_retina.{image}").app
-    served = {route.path for route in app.routes if "POST" in route.methods or "GET" in route.methods}
+    The method is the contract's (cortex's ``ResidentSpec``: health is read, the admin paths are POSTed), not whatever
+    the route happens to accept.
+    """
+    served = {
+        (route.path, method) for route in gpu_app(image).routes for method in getattr(route, "methods", None) or ()
+    }
     (res,) = load_tenant_manifest(ROOT / "images" / image / "gpu-tenant.yaml").residents
-    declared = {res.health_path, res.unload_path, res.warm_path, res.evict_path} - {None}
-    assert declared and declared <= served
+    declared = {
+        (res.health_path, "GET"),
+        (res.unload_path, "POST"),
+        (res.warm_path, "POST"),
+        (res.evict_path, "POST"),
+    }
+    declared = {(path, method) for path, method in declared if path is not None}
+    assert declared and declared <= served, declared - served
+
+
+def active_requirements(text: str) -> list[str]:
+    """requirements.txt's requirement lines: no comments, blank lines or trailing ``# ...``."""
+    lines = (line.split(" #", 1)[0].strip() for line in text.splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def test_active_requirements_skip_comments():
+    text = "# argus-cortex[remote,gpu,yaml]==0.18.0\n\nfastapi==0.1  # pinned\n"
+    assert active_requirements(text) == ["fastapi==0.1"]
 
 
 @pytest.mark.parametrize("image", ["singguard", "faces"])
 def test_a_gpu_image_ships_its_manifest_where_cortex_finds_it(image):
     """argus-cortex (from 0.15) reads /app/gpu-tenant.yaml with no ARGUS_GPU_TENANT_MANIFEST, and registers at startup."""
+    manifest = ROOT / "images" / image / "gpu-tenant.yaml"
+    assert manifest.is_file() and load_tenant_manifest(manifest).residents  # the file the COPY ships, and it parses
     text = (ROOT / "images" / image / "Dockerfile").read_text()
     assert f"COPY images/{image}/gpu-tenant.yaml /app/gpu-tenant.yaml" in text
-    assert "argus-cortex[remote,gpu,yaml]==0.18." in (ROOT / "images" / image / "requirements.txt").read_text()
+    requirements = active_requirements((ROOT / "images" / image / "requirements.txt").read_text())
+    assert [r for r in requirements if r.startswith("argus-cortex[remote,gpu,yaml]==0.18.")], requirements
 
 
 def test_the_faces_image_bakes_in_no_weights_and_runs_on_the_gpu():

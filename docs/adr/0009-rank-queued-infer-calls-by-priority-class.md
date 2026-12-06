@@ -19,7 +19,8 @@ already queued. At about 0.5 s per image on the CPU, that wait grew with the bat
 ## Decision drivers
 
 - An interactive read shouldn't wait for a whole batch (#42).
-- Without the header, nothing should change (#42).
+- Without the header, nothing should change (#42). That holds among unheaded calls, which stay FIFO with each other,
+  but not against `batch` calls: see Consequences.
 - Use cortex's `PRIORITY_CLASSES` rather than a list of our own (#42).
 
 ## Considered options
@@ -42,15 +43,20 @@ already queued. At about 0.5 s per image on the CPU, that wait grew with the bat
 ## Consequences
 
 - Good: an interactive OCR read runs next instead of after every queued batch read (#43).
+- Changed for callers that send no header: their `/infer` calls rank as `interactive`, so they now go ahead of every
+  queued `batch` or `background` call where they were FIFO before. Only callers of the same image compete, and the
+  one recorded sender of `batch` is argus-lens, to the OCR image (argus-lens#186): any other OCR caller that sends no header now
+  runs before lens's queued batch reads.
 - Bad: a steady stream of higher-class calls can hold back lower classes indefinitely. Neither #42 nor #43 records a
-  limit on that.
+  limit (no aging or maximum wait).
 - Faces, SingGuard, synthetic and C2PA run every call at the default class, because their routes don't read the header
   (#43).
 
 ## When to revisit
 
-When a caller sends the header to a route other than `/infer`, or when batch calls are seen starving. Not otherwise
-recorded.
+When a caller sends the header to a route other than `/infer`, or when batch calls starve. Starving is measurable:
+lens's batch OCR reads time out while `/health`'s `queued` shows `interactive` or `realtime` calls waiting. If that is
+seen, add aging (a waiter moves up a class after a maximum wait) rather than a per-class cap.
 
 ## Sources
 

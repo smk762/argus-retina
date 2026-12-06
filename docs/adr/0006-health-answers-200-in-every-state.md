@@ -31,8 +31,16 @@ Retina's images load their models in the background, so with `readiness=` every 
 ## Decision
 
 `sidecar.create_app` calls `install_health(app, service="argus-retina", ...)` on all eight images without `readiness=`.
-The `model` check only reads state and is not cached. An unloaded GPU model counts as `ok`, because the next request
-reloads it. A failed one counts as `degraded` (#13, #34). The Docker `HEALTHCHECK` (`python -m argus_retina.healthcheck`)
+The `model` check only reads state and is not cached, and passes exactly when the resident is `ready` (#13, #34):
+
+| `model_state` | `model` check | `status` |
+|---|---|---|
+| `loading` (the background load, or a reload) | failed | `degraded` |
+| `cpu` / `gpu` (loaded) | ok | `ok` |
+| `unloaded`, on a GPU image (the next request reloads it) | ok | `ok` |
+| `error` (the load failed) | failed | `degraded` |
+
+The body is 200 in every row. The Docker `HEALTHCHECK` (`python -m argus_retina.healthcheck`)
 reads the body, not the status code (`CLAUDE.md` "Layout").
 
 ## Consequences
