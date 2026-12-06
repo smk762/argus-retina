@@ -30,6 +30,7 @@ Moved from argus-cull's ``sidecar-common/sidecar.py`` (argus-cortex#88).
 
 from __future__ import annotations
 
+import asyncio
 import heapq
 import itertools
 import logging
@@ -166,6 +167,54 @@ class PriorityLock:
             return counts
 
 
+class AsyncPriorityGate:
+    """``PriorityLock``'s order for calls waiting on the event loop: highest class first, arrival order within one.
+
+    ``/infer`` waits here before it takes a worker thread. The threadpool hands out its threads first come, first
+    served, so a call that waited for one in a thread could sit behind every batch call that took one before it.
+    """
+
+    def __init__(self) -> None:
+        self._held = False
+        self._waiting: list[tuple[int, int, str, asyncio.Future[None]]] = []  # a heap of (rank, arrival, class, turn)
+        self._arrival = itertools.count()
+
+    async def acquire(self, priority: str = DEFAULT_PRIORITY) -> None:
+        rank = PRIORITY_CLASSES.index(priority)  # ValueError for an unknown class
+        if not self._held and not self._waiting:
+            self._held = True
+            return
+        turn: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        entry = (rank, next(self._arrival), priority, turn)
+        heapq.heappush(self._waiting, entry)
+        try:
+            await turn
+        except BaseException:
+            if turn.done() and not turn.cancelled():
+                self.release()  # handed the gate as it was cancelled: pass it on
+            else:
+                self._waiting.remove(entry)
+                heapq.heapify(self._waiting)
+            raise
+
+    def release(self) -> None:
+        if not self._held:
+            raise RuntimeError("release of an unheld AsyncPriorityGate")
+        while self._waiting:
+            turn = heapq.heappop(self._waiting)[3]
+            if not turn.done():
+                turn.set_result(None)  # the gate passes straight to the next waiter
+                return
+        self._held = False
+
+    def waiting(self) -> dict[str, int]:
+        """How many calls wait in each class, every class named."""
+        counts = dict.fromkeys(PRIORITY_CLASSES, 0)
+        for _rank, _arrival, priority, _turn in list(self._waiting):
+            counts[priority] += 1
+        return counts
+
+
 def request_priority(request: Request) -> str:
     """The caller's ``X-Argus-Priority``: ``interactive`` when absent or blank, a 400 when not a known class."""
     raw = request.headers.get(PRIORITY_HEADER, "").strip().lower()
@@ -261,6 +310,7 @@ class Resident:
         self.state: State = "unloaded"
         self.error = ""
         self._lock = PriorityLock()  # one inference, or one unload, at a time; waiters by priority class
+        self.admission = AsyncPriorityGate()  # /infer's place in line, taken before a worker thread
         self._load_lock = threading.Lock()  # one load at a time
         self._busy = 0
         self._busy_lock = threading.Lock()
@@ -305,10 +355,10 @@ class Resident:
             self.log.warning("%s", exc)
             # A request may have had its own lease and loaded the model meanwhile: a loaded model stays as it is.
             with self._load_lock:
-                if self._model is None:
+                # A request's own failed load keeps its reason: the refusal is not why the model is missing.
+                if self._model is None and self.state != "error":
                     self.error = str(exc)[:500]
-                    if self.state != "error":
-                        self.state = "unloaded"
+                    self.state = "unloaded"
 
     def start(self) -> threading.Thread:
         t = threading.Thread(target=self.load_leased, name=f"load-{self.name}", daemon=True)
@@ -359,6 +409,10 @@ class Resident:
             with self._busy_lock:
                 self._busy -= 1
                 self._last_done = time.monotonic()
+
+    def _queued(self) -> dict[str, int]:
+        waiting, admitting = self._lock.waiting(), self.admission.waiting()
+        return {c: waiting[c] + admitting[c] for c in PRIORITY_CLASSES}
 
     def detect(self, images: list[bytes], priority: str = DEFAULT_PRIORITY) -> list[list[dict[str, Any]]]:
         return self.run(lambda detect: detect(images), priority)
@@ -435,7 +489,7 @@ class Resident:
             "model_state": self.state,
             "busy": busy,
             "idle_s": idle,
-            "queued": self._lock.waiting(),
+            "queued": self._queued(),
             "detector": self.name,
             "device": self.device,
             **self.info,
@@ -536,6 +590,7 @@ def create_app(
                 images = await form_images(form)
             if not images:
                 raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")
+            await resident.admission.acquire(priority)
             try:
                 prediction = await run_in_threadpool(resident.detect, images, priority)
             except UnreadableImage as exc:
@@ -545,6 +600,8 @@ def create_app(
             except Exception as exc:
                 resident.log.exception("%s detect failed", resident.name)
                 raise HTTPException(status_code=500, detail=f"{resident.name} detect failed") from exc
+            finally:
+                resident.admission.release()
             return {"prediction": prediction, "success": True}
 
     if resident.device == "gpu":

@@ -316,7 +316,7 @@ def test_every_image_installs_cortex_for_the_health_route():
 
 
 def test_the_gpu_images_mount_the_suite_file_directory_readable_by_its_group():
-    """ADR-0009: the directory (so a replaced file arrives and a host without it starts), read-only, gid 8120."""
+    """argus-cortex ADR-0009: the directory (so a replaced file arrives and a host without it starts), read-only, gid 8120."""
     from argus_cortex.settings import SUITE_GID
 
     services = _compose()
