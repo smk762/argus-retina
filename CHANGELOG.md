@@ -5,15 +5,28 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
 ### Added
 
 - **`/health` is also argus-cortex's `ServiceHealth`** (argus-cortex#212, #209), on every image, served by `argus_cortex.service.install_health`. New fields: `service_version`, `service` (`argus-retina`), `status`, `started_at`, `wire` (`resident_version`), `capabilities`, `checks`, `read_only`, `build` (the source commit) and `peer` (`ARGUS_PEER`). Every field it had is still there with the same value, and it still answers `200` in every state. `status` is `ok` when a request would be served and `degraded` while the model loads or after it failed to (the `model` check gives the state); `starting` and its `503` are not used, because argus-iris and `NudeNetClient.info()` read the body while the model loads.
 - **Discovery labels in `compose.yaml`.** Each container carries `argus.peer` (`nudenet`, `erax`, `watermark`, `ocr`, `synthetic`, `c2pa`, `singguard`, `faces`), `argus.service: argus-retina`, `argus.health: /health` and `argus.port: "8080"`, and `ARGUS_PEER` in its environment, so argus-iris can list it in the suite's directory.
-- **The suite file.** SingGuard and faces read `ARGUS_GPU_BROKER_URL`, `ARGUS_GPU_BROKER_TOKEN` and `ARGUS_ADMIN_TOKEN` from `/etc/argus/suite.env` when the container's environment leaves them unset (argus-cortex's `settings`), and the lock-file warning at startup reads it too. The mount is a commented-out line in `compose.yaml`: compose has no optional bind mount, and the non-root image needs a root-owned, mode 444 copy.
+- **The suite file.** SingGuard and faces read `ARGUS_GPU_BROKER_URL`, `ARGUS_GPU_BROKER_TOKEN` and `ARGUS_ADMIN_TOKEN` from `/etc/argus/suite.env` when the container's environment leaves them unset (argus-cortex's `settings`), and the lock-file warning at startup reads it too. SingGuard also copies `HF_TOKEN` from it into its environment at startup (`settings.apply`), for `huggingface_hub`'s weight fetch. `compose.yaml` mounts the directory `/etc/argus` read-only on both and adds group `8120` (argus-cortex ADR-0009): the host file is root-owned, group `argus`, mode 640, and a host without it still starts (#41).
+- **`X-Argus-Priority` on `POST /infer`** (#42). Calls waiting for the model are served highest class first (`realtime`, `interactive`, `batch`, `background`, cortex's `PRIORITY_CLASSES`), in arrival order within a class, so argus-lens's interactive OCR reads no longer wait behind its queued batch reads. A running call is never pre-empted. No header is `interactive` (as before for every caller, and as `images/ocr/gpu-tenant.yaml` declares); an unknown class is a `400`. `/health` adds `queued`, the waiting calls per class. The lock is shared, so every image gets it; only `/infer` reads the header.
+- **Architecture decision records** in `docs/adr/` (#44): cortex's template, an index, and nine records backfilled from argus-cortex#88 and this repo's issues and PRs. They cover scope and contract, the AGPL licence, weights, the watermark and OCR model choices, `/health`, GPU residents, the admin token and priority queueing. All nine are `proposed` until accepted.
 
 ### Changed
 
-- **argus-cortex 0.16**: the GPU images pin `argus-cortex[remote,gpu,yaml]==0.16.0` (was 0.15.0) and the package `>=0.16,<0.17`. **The CPU images now install argus-cortex too** (through the `server` extra, no extras of its own: pydantic only), for the health route.
+- CI calls argus-ci at its `v1.0.0` release, pinned by commit SHA, instead of the moving `@v1` tag; Dependabot proposes each later argus-ci release as a PR.
+- **`/admin/evict` answers `501` and leaves the model loaded.** It was an unload under another name, but argus-cortex's evict promises a model kept warm on a CPU stage, which neither GPU image has. It sits behind the same auth as the other admin routes, and no `gpu-tenant.yaml` declares an `evict_path`. `/admin/unload` and `/admin/wake` are unchanged.
+- **Every workflow action is pinned by commit SHA**, with its release as a comment, and moves to its current major: `actions/checkout` 7, `actions/upload-artifact` 7, `actions/download-artifact` 8 (a digest mismatch now fails the download), `docker/build-push-action` 7, `docker/login-action` 4.
+- `python -m argus_retina.healthcheck` takes only a port number (1–65535) from `PORT`, and is unhealthy without opening a connection otherwise.
+- **The admin routes are closed without a token.** On SingGuard and faces, `/admin/unload`, `/admin/evict` and `/admin/wake` answered anyone while `ARGUS_ADMIN_TOKEN` was unset. They now answer `503` until a token is set, as argus-echo's engines do. `ARGUS_ADMIN_INSECURE=1` opens them without a token, for local development only; it does not waive a token that is set. Both are read on every request. **If you ran either image without `ARGUS_ADMIN_TOKEN`, argus-iris can no longer unload it until you set one** (compose passes both variables through).
+- **argus-cortex 0.18**: the GPU images pin `argus-cortex[remote,gpu,yaml]==0.18.1` (was 0.15.0) and the package `>=0.18,<0.19`. **The CPU images now install argus-cortex too** (through the `server` extra, no extras of its own: pydantic only), for the health route.
+
+### Fixed
+
+- **A refused startup lease no longer marks a loaded model `unloaded`.** When a request had its own lease and loaded the model while the startup load waited, the startup thread's refusal overwrote the state, so `/health` reported `model_state: unloaded` with a stale error for a resident model.
 
 ## [0.3.0] - 2026-11-23
 

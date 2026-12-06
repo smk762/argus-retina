@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -164,8 +165,8 @@ def test_health_is_also_cortex_service_health_and_keeps_every_field_it_had(monke
     # Everything Resident.health() answered before is still there, unchanged.
     assert {k: body[k] for k in r.health() if k != "idle_s"} == {k: v for k, v in r.health().items() if k != "idle_s"}
     assert set(r.health()) == {
-        "resident_version", "model_state", "busy", "idle_s", "detector", "device", "model", "resolution", "version",
-        "commit",
+        "resident_version", "model_state", "busy", "idle_s", "queued", "detector", "device", "model", "resolution",
+        "version", "commit",
     }  # fmt: skip
     assert resp.headers["cache-control"] == "no-store"
 
@@ -353,11 +354,22 @@ def test_unload_frees_the_model_and_wake_loads_it_again():
     r.load()
     reply = ResidentActionReply.model_validate(c.post("/admin/unload").json())
     assert reply.model_state == "unloaded" and reply.unloaded is True and released == [1]
-    again = ResidentActionReply.model_validate(c.post("/admin/evict").json())  # evict is an unload here
+    again = ResidentActionReply.model_validate(c.post("/admin/unload").json())
     assert again.unloaded is False and released == [1]
     woke = ResidentActionReply.model_validate(c.post("/admin/wake").json())
     assert woke.model_state == "gpu" and woke.unloaded is None and loads == [1, 1]
     assert c.post("/admin/wake").status_code == 200 and loads == [1, 1]  # already loaded: nothing to do
+
+
+def test_evict_refuses_and_leaves_the_model_loaded():
+    # Cortex's evict keeps the model warm on a CPU stage. There is none here, so an evict that unloaded would tell the
+    # broker the model is still warm when it is gone.
+    released = []
+    c, r = gpu_client(released=released)
+    r.load()
+    resp = c.post("/admin/evict")
+    assert resp.status_code == 501 and "/admin/unload" in resp.json()["detail"]
+    assert r.state == "gpu" and released == []
 
 
 def test_a_release_failure_still_leaves_the_model_unloaded(caplog):
@@ -445,9 +457,32 @@ def test_admin_routes_while_loading_or_failed_are_503():
     assert resp.status_code == 503 and "out of memory" in resp.json()["detail"]
 
 
+def test_admin_routes_are_closed_without_a_token_unless_opened(monkeypatch):
+    c, r = gpu_client()
+    r.load()
+    monkeypatch.delenv("ARGUS_ADMIN_INSECURE")
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        resp = c.post(path)
+        assert resp.status_code == 503 and "ARGUS_ADMIN_TOKEN" in resp.json()["detail"]
+    assert r.state == "gpu"  # nothing was unloaded
+    monkeypatch.setenv("ARGUS_ADMIN_INSECURE", "0")
+    assert c.post("/admin/unload").status_code == 503
+    monkeypatch.setenv("ARGUS_ADMIN_INSECURE", "1")  # read per request: no restart
+    assert c.post("/admin/unload").status_code == 200
+
+
+def test_admin_insecure_does_not_waive_a_token_that_is_set(monkeypatch):
+    c, r = gpu_client()
+    r.load()
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "s3cret")
+    assert c.post("/admin/unload").status_code == 401  # ARGUS_ADMIN_INSECURE=1 is set (the fixture)
+    assert c.post("/admin/unload", headers={"Authorization": "Bearer s3cret"}).status_code == 200
+
+
 def test_admin_routes_need_the_token_when_one_is_set(monkeypatch):
     c, r = gpu_client()
     r.load()
+    monkeypatch.delenv("ARGUS_ADMIN_INSECURE")
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "s3cret")
     assert c.post("/admin/unload").status_code == 401
     assert c.post("/admin/unload", headers={"Authorization": "Bearer nope"}).status_code == 401
@@ -591,6 +626,22 @@ def test_a_refused_startup_lease_loads_on_the_next_request():
     assert loads == [1] and r.state == "gpu" and r.error == ""
 
 
+def test_a_refused_startup_lease_never_marks_a_model_a_request_loaded_as_unloaded():
+    """The startup lease is refused after a request had its own lease and loaded the model: /health keeps reporting
+    the loaded model (audit pack-argus-retina-57fd785950)."""
+    loads: list[int] = []
+    r = Resident("Guard", lambda: loads.append(1) or (lambda images: [[] for _ in images]), {}, device="gpu")
+
+    def lease():
+        r.load()  # a request's load wins the race while the startup thread waits for its lease
+        raise TimeoutError("broker queue full")
+
+    r._lease = lease
+    r.load_leased()
+    assert loads == [1] and r._model is not None
+    assert r.state == "gpu" and r.error == "" and r.health()["model_state"] == "gpu"
+
+
 def test_a_gpu_load_that_failed_on_demand_tries_again_on_the_next_request():
     calls = []
 
@@ -708,3 +759,214 @@ def test_a_coordinator_that_cannot_be_built_does_not_stop_the_server():
 
     with _gpu_app(broken) as c:
         assert c.get("/health").status_code == 200
+
+
+# --- X-Argus-Priority: waiting calls are served by class, in arrival order within one --------------------------------
+
+
+def _held_resident():
+    """A loaded resident whose first call blocks until released, recording the order calls run in."""
+    order: list[bytes] = []
+    started, release = threading.Event(), threading.Event()
+
+    def load():
+        def detect_all(images):
+            order.append(images[0])
+            if images[0] == b"first":
+                started.set()
+                release.wait(5)
+            return [[] for _ in images]
+
+        return detect_all
+
+    _, r = client(load)
+    r.load()
+    return r, order, started, release
+
+
+def _queue(r: Resident, label: bytes, priority: str) -> threading.Thread:
+    """Start a call and wait until it is queued behind the running one."""
+    before = sum(r._lock.waiting().values())
+    t = threading.Thread(target=r.detect, args=([label], priority))
+    t.start()
+    deadline = time.monotonic() + 5
+    while sum(r._lock.waiting().values()) == before and time.monotonic() < deadline:
+        time.sleep(0.001)
+    return t
+
+
+def test_an_interactive_call_overtakes_queued_batch_calls_and_each_class_keeps_arrival_order():
+    r, order, started, release = _held_resident()
+    first = threading.Thread(target=r.detect, args=([b"first"], "batch"))
+    first.start()
+    assert started.wait(5)
+    waiting = [
+        _queue(r, b"b1", "batch"),
+        _queue(r, b"b2", "batch"),
+        _queue(r, b"bg", "background"),
+        _queue(r, b"i1", "interactive"),
+        _queue(r, b"i2", "interactive"),
+        _queue(r, b"rt", "realtime"),
+    ]
+    assert r.health()["queued"] == {"realtime": 1, "interactive": 2, "batch": 2, "background": 1}
+    assert order == [b"first"]  # the running call is never pre-empted
+    release.set()
+    for t in [first, *waiting]:
+        t.join(5)
+        assert not t.is_alive()
+    assert order == [b"first", b"rt", b"i1", b"i2", b"b1", b"b2", b"bg"]
+    assert r.health()["queued"] == {"realtime": 0, "interactive": 0, "batch": 0, "background": 0}
+
+
+def test_a_resident_refuses_an_unknown_priority_class():
+    _, r = client(fake_loader([]))
+    r.load()
+    with pytest.raises(ValueError):
+        r.detect([png()], "urgent")
+
+
+def test_a_waiter_that_gives_up_leaves_the_queue_and_the_next_one_runs():
+    lock = sidecar.PriorityLock()
+    assert lock.acquire("batch")
+    assert lock.acquire("interactive", blocking=False) is False  # held: unload and wake see Busy
+    got: list[str] = []
+
+    def wait(priority: str) -> None:
+        lock.acquire(priority)
+        got.append(priority)
+        lock.release()
+
+    t = threading.Thread(target=wait, args=("batch",))
+    t.start()
+    while lock.waiting()["batch"] == 0:
+        time.sleep(0.001)
+    assert lock.acquire("realtime", blocking=False) is False  # someone waits: no barging in
+    lock.release()
+    t.join(5)
+    assert got == ["batch"] and lock.waiting()["batch"] == 0
+    with pytest.raises(RuntimeError):
+        lock.release()
+
+
+@pytest.mark.parametrize(("header", "expected"), [(None, "interactive"), ("", "interactive"), (" Batch ", "batch")])
+def test_infer_reads_the_priority_header(header, expected, monkeypatch):
+    c, r = client(fake_loader([]))
+    r.load()
+    seen: list[str] = []
+    real = r.detect
+    monkeypatch.setattr(r, "detect", lambda images, priority: seen.append(priority) or real(images, priority))
+    headers = {} if header is None else {sidecar.PRIORITY_HEADER: header}
+    resp = c.post("/infer", files=[("f1", ("a.png", png(), "image/png"))], headers=headers)
+    assert resp.status_code == 200 and seen == [expected]
+
+
+def test_infer_refuses_an_unknown_priority_with_a_400():
+    calls: list[int] = []
+    c, r = client(fake_loader(calls))
+    r.load()
+    resp = c.post("/infer", files=[("f1", ("a.png", png(), "image/png"))], headers={sidecar.PRIORITY_HEADER: "urgent"})
+    assert resp.status_code == 400 and "interactive" in resp.json()["detail"] and calls == []
+
+
+@pytest.mark.parametrize("port", ["", "0", "65536", "80/x", "1@evil", "８０"])
+def test_the_healthcheck_takes_only_a_port_number_from_the_environment(port, monkeypatch):
+    from argus_retina import healthcheck
+
+    def urlopen(*a, **k):
+        raise AssertionError("opened a URL")
+
+    monkeypatch.setenv("PORT", port)
+    monkeypatch.setattr(healthcheck.urllib.request, "urlopen", urlopen)
+    assert healthcheck.main() == 1
+
+
+# --- /infer takes its place in line before a worker thread -----------------------------------------------------------
+
+
+def test_the_async_gate_serves_by_class_then_arrival_and_drops_a_cancelled_waiter():
+    async def scenario() -> list[str]:
+        gate, got = sidecar.AsyncPriorityGate(), []
+        await gate.acquire("batch")
+
+        async def wait(label: str, priority: str) -> None:
+            await gate.acquire(priority)
+            got.append(label)
+            gate.release()
+
+        tasks = [asyncio.create_task(wait(label, p)) for label, p in [("b1", "batch"), ("i1", "interactive")]]
+        cancelled = asyncio.create_task(wait("gone", "realtime"))
+        tasks.append(asyncio.create_task(wait("b2", "batch")))
+        await asyncio.sleep(0)
+        assert gate.waiting() == {"realtime": 1, "interactive": 1, "batch": 2, "background": 0}
+        cancelled.cancel()
+        await asyncio.sleep(0)
+        assert gate.waiting()["realtime"] == 0
+        gate.release()
+        await asyncio.gather(*tasks)
+        with pytest.raises(RuntimeError):
+            gate.release()
+        return got
+
+    assert asyncio.run(scenario()) == ["i1", "b1", "b2"]
+
+
+def test_an_interactive_infer_overtakes_batch_calls_that_outnumber_the_worker_threads():
+    """Queued /infer calls used to wait for the lock inside a worker thread, handed out first come, first served: with
+    every thread taken by a waiting batch call, an interactive one waited behind them (release review of v0.4.0)."""
+    order: list[bytes] = []
+    release = threading.Event()
+
+    def load():
+        def detect_all(images):
+            order.append(images[0])
+            if images[0] == b"first":
+                release.wait(5)
+            return [[] for _ in images]
+
+        return detect_all
+
+    r = Resident("NudeNet", load, {"model": "m"})
+    r.load()
+    app = create_app(r, load=False)
+
+    async def scenario() -> None:
+        import anyio.to_thread
+        import httpx
+
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 2  # this loop's threadpool: two threads
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://retina") as c:
+
+            def post(label: bytes, priority: str):
+                files = [("f1", ("a.png", label, "image/png"))]
+                return asyncio.create_task(c.post("/infer", files=files, headers={sidecar.PRIORITY_HEADER: priority}))
+
+            async def until(cond) -> None:
+                for _ in range(500):
+                    if cond():
+                        return
+                    await asyncio.sleep(0.01)
+                raise AssertionError("timed out")
+
+            calls = [post(b"first", "batch")]
+            await until(lambda: order == [b"first"])
+            calls += [post(b"b%d" % i, "batch") for i in range(4)]
+            await until(lambda: r.health()["queued"]["batch"] == 4)
+            calls.append(post(b"interactive", "interactive"))
+            await until(lambda: r.health()["queued"]["interactive"] == 1)
+            release.set()
+            assert all(resp.status_code == 200 for resp in await asyncio.gather(*calls))
+
+    asyncio.run(scenario())
+    assert order == [b"first", b"interactive", b"b0", b"b1", b"b2", b"b3"]
+
+
+def test_a_refused_startup_lease_keeps_the_reason_a_request_s_load_failed():
+    r = Resident("Guard", lambda: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")), {}, device="gpu")
+
+    def lease():
+        r.load()  # a request's own load fails while the startup thread waits for its lease
+        raise TimeoutError("broker queue full")
+
+    r._lease = lease
+    r.load_leased()
+    assert r.state == "error" and "CUDA out of memory" in r.error

@@ -85,7 +85,8 @@ services:
   singguard:
     # The one GPU image, so it starts only with `docker compose --profile gpu up -d`. No weights in the image: the
     # first start fetches SingGuard-4b (8.9 GB) into the volume and checks every file's sha256; later starts reuse it.
-    # Set ARGUS_ADMIN_TOKEN so only argus-iris can unload it.
+    # Set ARGUS_ADMIN_TOKEN so argus-iris can unload it: without one /admin/* answers 503. ARGUS_ADMIN_INSECURE=1 opens
+    # them with no token, for local development only.
     image: ghcr.io/smk762/argus-retina-singguard:${RETINA_TAG:-latest}
     build:
       context: .
@@ -102,6 +103,7 @@ services:
       - SINGGUARD_QUANT=${SINGGUARD_QUANT:-4bit}
       - SINGGUARD_FORCE_THINKING=${SINGGUARD_FORCE_THINKING:-}
       - ARGUS_ADMIN_TOKEN=${ARGUS_ADMIN_TOKEN:-}
+      - ARGUS_ADMIN_INSECURE=${ARGUS_ADMIN_INSECURE:-}
       # GPU leases (argus_cortex.gpu): the host's settings, as the suite's other GPU stages take them. Unset is none.
       # ARGUS_GPU_BROKER_URL and _TOKEN alone ask argus-iris, falling back to a host lock at ARGUS_GPU_LEASE_PATH, and
       # register images/singguard/gpu-tenant.yaml at startup (container: singguard, this service). For the broker to
@@ -112,12 +114,15 @@ services:
       - ARGUS_GPU_BROKER_FALLBACK=${ARGUS_GPU_BROKER_FALLBACK:-lease}
       - ARGUS_GPU_LEASE_PATH=/run/argus-gpu/argus-gpu.lock
       - ARGUS_GPU_LEASE_TIMEOUT_S=${ARGUS_GPU_LEASE_TIMEOUT_S:-300}
+    # The suite file (argus_cortex.settings, ADR-0009): the broker URL and token, ARGUS_ADMIN_TOKEN and HF_TOKEN,
+    # written once for the host instead of in each repo's .env. The host file is /etc/argus/suite.env, owned by root,
+    # group argus (gid 8120), mode 640; `python -m argus_cortex.settings --container` prints the host steps. The
+    # directory is mounted, not the file, so a replaced file reaches the running container and a host without it
+    # still starts. A value set above still wins.
+    group_add:
+      - "8120"
     volumes:
-      # The suite file (argus_cortex.settings): the broker URL and token and ARGUS_ADMIN_TOKEN, written once for the
-      # host instead of in each repo's .env. Compose has no optional bind mount, so uncomment this where the file
-      # exists. The image runs as a non-root user, so mount a root-owned, mode 444 copy (cortex reads no other file
-      # it doesn't own); a mode 600 file from your home is unreadable in here. A value set above still wins.
-      # - /etc/argus/suite.env:/etc/argus/suite.env:ro
+      - /etc/argus:/etc/argus:ro
       - singguard_weights:/models/singguard
       # The host lock every argus GPU service shares, for when the broker can't be reached.
       - ${ARGUS_GPU_LOCK_DIR:-/tmp/argus-gpu}:/run/argus-gpu
@@ -144,15 +149,17 @@ services:
       - FACES_DET_THRESH=${FACES_DET_THRESH:-0.5}
       - FACES_GPU_MEM_LIMIT_MB=${FACES_GPU_MEM_LIMIT_MB:-1024}
       - ARGUS_ADMIN_TOKEN=${ARGUS_ADMIN_TOKEN:-}
+      - ARGUS_ADMIN_INSECURE=${ARGUS_ADMIN_INSECURE:-}
       - ARGUS_GPU_COORDINATOR=${ARGUS_GPU_COORDINATOR:-}
       - ARGUS_GPU_BROKER_URL=${ARGUS_GPU_BROKER_URL:-}
       - ARGUS_GPU_BROKER_TOKEN=${ARGUS_GPU_BROKER_TOKEN:-}
       - ARGUS_GPU_BROKER_FALLBACK=${ARGUS_GPU_BROKER_FALLBACK:-lease}
       - ARGUS_GPU_LEASE_PATH=/run/argus-gpu/argus-gpu.lock
       - ARGUS_GPU_LEASE_TIMEOUT_S=${ARGUS_GPU_LEASE_TIMEOUT_S:-300}
+    group_add:
+      - "8120"  # the suite file's group, as for singguard above
     volumes:
-      # The suite file, as for singguard above (uncomment where it exists).
-      # - /etc/argus/suite.env:/etc/argus/suite.env:ro
+      - /etc/argus:/etc/argus:ro
       - type: bind
         source: ${INSIGHTFACE_ROOT:-./images/faces/weights/insightface}
         target: /models/insightface

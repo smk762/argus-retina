@@ -15,17 +15,24 @@ used, because argus-iris and ``NudeNetClient.info()`` read the body while the mo
 
 The model loads on a background thread at startup, so ``/health`` answers ``loading`` (then ``cpu`` or ``gpu``, or
 ``error``) instead of the port staying closed. ``/infer`` answers 503 until it is loaded. One inference runs at a time.
+Calls waiting for it are served by ``X-Argus-Priority`` (cortex's ``PRIORITY_CLASSES``, ``realtime`` first), in arrival
+order within a class; none is pre-empted once it starts. No header is ``interactive``; an unknown class is a 400.
+``/health``'s ``queued`` counts the waiting calls per class.
 
 An image that holds VRAM (``Resident(..., device="gpu")``) also serves argus-cortex's resident admin routes,
 ``POST /admin/unload``, ``/admin/evict`` and ``/admin/wake``, behind ``Authorization: Bearer $ARGUS_ADMIN_TOKEN``
-(open while the token is unset, as the suite's other residents are). They answer ``ResidentActionReply``, or 409
-``ResidentBusyReply`` while work runs. After an unload the next request loads the model again.
+(closed with a 503 while the token is unset, unless ``ARGUS_ADMIN_INSECURE=1`` opens them for local development, as
+argus-echo's engines do). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
+runs; evict answers 501, as there is no CPU stage to evict to. After an unload the next request loads the model again.
 
 Moved from argus-cull's ``sidecar-common/sidecar.py`` (argus-cortex#88).
 """
 
 from __future__ import annotations
 
+import asyncio
+import heapq
+import itertools
 import logging
 import os
 import threading
@@ -34,7 +41,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from typing import Any, Literal
 
-from argus_cortex.gpu_wire import RESIDENT_VERSION
+from argus_cortex.gpu_wire import PRIORITY_CLASSES, RESIDENT_VERSION
 from argus_cortex.service import DependencyCheck, install_health
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -98,6 +105,124 @@ class _Entered:
 
     def __exit__(self, *exc_info: Any) -> Any:
         return self._cm.__exit__(*exc_info)
+
+
+PRIORITY_HEADER = "X-Argus-Priority"
+DEFAULT_PRIORITY = "interactive"  # a caller that sends no header, as images/ocr/gpu-tenant.yaml declares
+
+
+class PriorityLock:
+    """A lock whose waiters get it highest priority class first (``PRIORITY_CLASSES``), in arrival order within one.
+
+    The holder is never pre-empted. ``acquire(blocking=False)`` succeeds only when nothing holds or waits for it.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._held = False
+        self._waiting: list[tuple[int, int, str]] = []  # a heap of (rank, arrival, class)
+        self._arrival = itertools.count()
+
+    def acquire(self, priority: str = DEFAULT_PRIORITY, blocking: bool = True) -> bool:
+        rank = PRIORITY_CLASSES.index(priority)  # ValueError for an unknown class
+        with self._cond:
+            if not self._held and not self._waiting:
+                self._held = True
+                return True
+            if not blocking:
+                return False
+            ticket = (rank, next(self._arrival), priority)
+            heapq.heappush(self._waiting, ticket)
+            try:
+                while self._held or self._waiting[0] != ticket:
+                    self._cond.wait()
+            except BaseException:
+                self._waiting.remove(ticket)
+                heapq.heapify(self._waiting)
+                self._cond.notify_all()  # the head may have changed
+                raise
+            heapq.heappop(self._waiting)
+            self._held = True
+            return True
+
+    def release(self) -> None:
+        with self._cond:
+            if not self._held:
+                raise RuntimeError("release of an unheld PriorityLock")
+            self._held = False
+            self._cond.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.release()
+
+    def waiting(self) -> dict[str, int]:
+        """How many calls wait in each class, every class named."""
+        with self._cond:
+            counts = dict.fromkeys(PRIORITY_CLASSES, 0)
+            for _rank, _arrival, priority in self._waiting:
+                counts[priority] += 1
+            return counts
+
+
+class AsyncPriorityGate:
+    """``PriorityLock``'s order for calls waiting on the event loop: highest class first, arrival order within one.
+
+    ``/infer`` waits here before it takes a worker thread. The threadpool hands out its threads first come, first
+    served, so a call that waited for one in a thread could sit behind every batch call that took one before it.
+    """
+
+    def __init__(self) -> None:
+        self._held = False
+        self._waiting: list[tuple[int, int, str, asyncio.Future[None]]] = []  # a heap of (rank, arrival, class, turn)
+        self._arrival = itertools.count()
+
+    async def acquire(self, priority: str = DEFAULT_PRIORITY) -> None:
+        rank = PRIORITY_CLASSES.index(priority)  # ValueError for an unknown class
+        if not self._held and not self._waiting:
+            self._held = True
+            return
+        turn: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        entry = (rank, next(self._arrival), priority, turn)
+        heapq.heappush(self._waiting, entry)
+        try:
+            await turn
+        except BaseException:
+            if turn.done() and not turn.cancelled():
+                self.release()  # handed the gate as it was cancelled: pass it on
+            else:
+                self._waiting.remove(entry)
+                heapq.heapify(self._waiting)
+            raise
+
+    def release(self) -> None:
+        if not self._held:
+            raise RuntimeError("release of an unheld AsyncPriorityGate")
+        while self._waiting:
+            turn = heapq.heappop(self._waiting)[3]
+            if not turn.done():
+                turn.set_result(None)  # the gate passes straight to the next waiter
+                return
+        self._held = False
+
+    def waiting(self) -> dict[str, int]:
+        """How many calls wait in each class, every class named."""
+        counts = dict.fromkeys(PRIORITY_CLASSES, 0)
+        for _rank, _arrival, priority, _turn in list(self._waiting):
+            counts[priority] += 1
+        return counts
+
+
+def request_priority(request: Request) -> str:
+    """The caller's ``X-Argus-Priority``: ``interactive`` when absent or blank, a 400 when not a known class."""
+    raw = request.headers.get(PRIORITY_HEADER, "").strip().lower()
+    if not raw:
+        return DEFAULT_PRIORITY
+    if raw not in PRIORITY_CLASSES:
+        raise HTTPException(status_code=400, detail=f"{PRIORITY_HEADER} must be one of {', '.join(PRIORITY_CLASSES)}")
+    return raw
 
 
 class Busy(RuntimeError):
@@ -184,7 +309,8 @@ class Resident:
         self._model: Any = None
         self.state: State = "unloaded"
         self.error = ""
-        self._lock = threading.Lock()  # one inference, or one unload, at a time
+        self._lock = PriorityLock()  # one inference, or one unload, at a time; waiters by priority class
+        self.admission = AsyncPriorityGate()  # /infer's place in line, taken before a worker thread
         self._load_lock = threading.Lock()  # one load at a time
         self._busy = 0
         self._busy_lock = threading.Lock()
@@ -227,25 +353,35 @@ class Resident:
                 self.load()
         except NotReady as exc:
             self.log.warning("%s", exc)
-            self.state, self.error = "unloaded", str(exc)[:500]
+            # A request may have had its own lease and loaded the model meanwhile: a loaded model stays as it is.
+            with self._load_lock:
+                # A request's own failed load keeps its reason: the refusal is not why the model is missing.
+                if self._model is None and self.state != "error":
+                    self.error = str(exc)[:500]
+                    self.state = "unloaded"
 
     def start(self) -> threading.Thread:
         t = threading.Thread(target=self.load_leased, name=f"load-{self.name}", daemon=True)
         t.start()
         return t
 
-    def run(self, work: Callable[[Any], Any]) -> Any:
+    def run(self, work: Callable[[Any], Any], priority: str = DEFAULT_PRIORITY) -> Any:
         """``work(model)``, one call at a time. A GPU model unloaded by an admin loads again first.
+
+        Waiting calls start highest *priority* class first, in arrival order within a class.
 
         Raises ``NotReady`` while the model is loading or failed to load, or when a GPU lease can't be had. A refused
         lease keeps its reason, and a model that is not loaded stays ``unloaded``, so ``/health`` says why. A GPU model
         that failed to load tries again on each request (a lease or out-of-memory failure passes once argus-iris makes
         room); a CPU one does not.
         """
+        if priority not in PRIORITY_CLASSES:
+            raise ValueError(f"unknown priority class {priority!r}")
         with self._busy_lock:
             self._busy += 1
         try:
-            with self._lock:
+            self._lock.acquire(priority)
+            try:
                 entered = False
                 try:
                     with self._leased():
@@ -267,13 +403,19 @@ class Resident:
                         if self._model is None and self.state != "error":
                             self.state = "unloaded"
                     raise
+            finally:
+                self._lock.release()
         finally:
             with self._busy_lock:
                 self._busy -= 1
                 self._last_done = time.monotonic()
 
-    def detect(self, images: list[bytes]) -> list[list[dict[str, Any]]]:
-        return self.run(lambda detect: detect(images))
+    def _queued(self) -> dict[str, int]:
+        waiting, admitting = self._lock.waiting(), self.admission.waiting()
+        return {c: waiting[c] + admitting[c] for c in PRIORITY_CLASSES}
+
+    def detect(self, images: list[bytes], priority: str = DEFAULT_PRIORITY) -> list[list[dict[str, Any]]]:
+        return self.run(lambda detect: detect(images), priority)
 
     @property
     def accepting(self) -> bool:
@@ -347,6 +489,7 @@ class Resident:
             "model_state": self.state,
             "busy": busy,
             "idle_s": idle,
+            "queued": self._queued(),
             "detector": self.name,
             "device": self.device,
             **self.info,
@@ -442,12 +585,14 @@ def create_app(
         async def infer_route(request: Request) -> dict[str, Any]:
             if not resident.accepting:
                 raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
+            priority = request_priority(request)
             async with request.form() as form:  # closes the spooled upload files
                 images = await form_images(form)
             if not images:
                 raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")
+            await resident.admission.acquire(priority)
             try:
-                prediction = await run_in_threadpool(resident.detect, images)
+                prediction = await run_in_threadpool(resident.detect, images, priority)
             except UnreadableImage as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             except NotReady as exc:
@@ -455,6 +600,8 @@ def create_app(
             except Exception as exc:
                 resident.log.exception("%s detect failed", resident.name)
                 raise HTTPException(status_code=500, detail=f"{resident.name} detect failed") from exc
+            finally:
+                resident.admission.release()
             return {"prediction": prediction, "success": True}
 
     if resident.device == "gpu":
@@ -463,15 +610,29 @@ def create_app(
     return app
 
 
+def admin_insecure() -> bool:
+    """Whether ``ARGUS_ADMIN_INSECURE`` opens the admin routes while no ``ARGUS_ADMIN_TOKEN`` is set."""
+    return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
+
+
 def add_admin_routes(app: FastAPI, resident: Resident) -> None:
     """``/admin/unload``, ``/admin/evict`` and ``/admin/wake`` (argus-cortex's resident contract).
 
-    Evict is an unload here: a GPU model on this server has no CPU stage to keep it warm in (a 4-bit bitsandbytes
-    model can't move to the CPU), so a manifest declares only ``unload_path`` and ``warm_path``.
+    Cortex's evict moves a model to a CPU stage and keeps it warm; a GPU model on this server has none (a 4-bit
+    bitsandbytes model can't move to the CPU). So ``/admin/evict`` refuses with 501 and changes nothing, rather than
+    unloading under a name that promises a warm model, and a manifest declares only ``unload_path`` and ``warm_path``.
     """
     from argus_cortex.auth import bearer  # noqa: PLC0415 - CPU images need no admin
 
-    admin = [Depends(bearer("ARGUS_ADMIN_TOKEN", open_when_unset=True))]
+    # Closed (503) while ARGUS_ADMIN_TOKEN is unset, unless ARGUS_ADMIN_INSECURE=1 opens them for local development:
+    # the rule argus-echo's engines follow. Both are read on every request, so neither needs a restart.
+    closed = bearer("ARGUS_ADMIN_TOKEN")
+    opened = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=True)
+
+    async def require_admin(request: Request) -> None:
+        await (opened if admin_insecure() else closed)(request)
+
+    admin = [Depends(require_admin)]
 
     def act(action: Callable[[], bool | None]) -> Callable[[], Any]:
         async def route() -> Any:
@@ -487,7 +648,13 @@ def add_admin_routes(app: FastAPI, resident: Resident) -> None:
         return route
 
     app.add_api_route("/admin/unload", act(resident.unload), methods=["POST"], dependencies=admin)
-    app.add_api_route("/admin/evict", act(resident.unload), methods=["POST"], dependencies=admin)
+
+    async def evict() -> Any:
+        raise HTTPException(
+            status_code=501, detail=f"{resident.name} has no CPU stage to evict to: POST /admin/unload frees the card"
+        )
+
+    app.add_api_route("/admin/evict", evict, methods=["POST"], dependencies=admin)
     app.add_api_route("/admin/wake", act(resident.wake), methods=["POST"], dependencies=admin)
 
 

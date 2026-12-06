@@ -1,5 +1,8 @@
 # argus-retina
 
+[![dragonhound.dev](https://img.shields.io/badge/dragonhound.dev-argus--retina-1d5f74)](https://dragonhound.dev/packages/retina/)
+[![Docs](https://img.shields.io/badge/docs-docs.dragonhound.dev-2a4a7a)](https://docs.dragonhound.dev/packages/retina/)
+
 The Argus suite's shared detector servers. Each server is a small, stateless model: an image (or text) goes in, and scores, detections, a policy verdict or a signed manifest come out. Each model ships as its own container image, and all of them speak one HTTP contract. Retina only senses. The calling stages own the thresholds and verdicts.
 
 Part of the [Argus suite](https://github.com/smk762/argus-cortex/blob/dev/SUITE.md). Design: [argus-cortex#88](https://github.com/smk762/argus-cortex/issues/88). First job: [argus-cortex#79](https://github.com/smk762/argus-cortex/issues/79), one shared NudeNet 640m instead of a copy in every repo.
@@ -27,7 +30,9 @@ docker compose --profile gpu up -d   # SingGuard on :8134, faces on :8135
 
 Compose labels each container for the suite's directory (argus-iris reads them): `argus.peer` is the name callers ask for (`nudenet`, `erax`, `watermark`, `ocr`, `synthetic`, `c2pa`, `singguard`, `faces`), with `argus.service: argus-retina`, `argus.health: /health` and `argus.port: "8080"`. A caller on argus-cortex 0.16 finds a server through `argus_cortex.peers`: its own variable, then the suite-wide `ARGUS_<PEER>_URL` (`ARGUS_NUDENET_URL`, `ARGUS_OCR_URL`, ...).
 
-Settings a host's services share (`ARGUS_GPU_BROKER_URL`, `ARGUS_GPU_BROKER_TOKEN`, `ARGUS_ADMIN_TOKEN`) can live in the suite file, `/etc/argus/suite.env` in the container, instead of this repo's `.env`. Only the GPU images read any, and a value set in the container's environment wins. Compose has no optional bind mount, so the mount is a commented-out line on `singguard` and `faces`: uncomment it where the file exists. The images run as a non-root user, and cortex reads a suite file only if it belongs to that user or to root, so mount a root-owned copy with mode 444; a mode 600 file from your home directory is unreadable in the container, which logs a warning and carries on without it.
+Settings a host's services share (`ARGUS_GPU_BROKER_URL`, `ARGUS_GPU_BROKER_TOKEN`, `ARGUS_ADMIN_TOKEN`, `HF_TOKEN`) can live in the suite file, `/etc/argus/suite.env`, instead of this repo's `.env`. Only the GPU images read any, and a value set in the container's environment wins. `compose.yaml` mounts the directory `/etc/argus` read-only on `singguard` and `faces` and adds the containers to group `8120`, so the host file should be owned by root, group `argus` (gid 8120), mode 640; `python -m argus_cortex.settings --container` prints the host steps. A host without the directory still starts, with no suite settings.
+
+Calls to `POST /infer` that wait for the model are served by the caller's `X-Argus-Priority` (`realtime`, `interactive`, `batch`, `background`; no header is `interactive`, an unknown class is a 400), in arrival order within a class, so an interactive OCR read does not wait behind a queued batch. A call that has started is never pre-empted. `/health`'s `queued` counts the waiting calls per class.
 
 ### SingGuard: one guard for the suite
 
@@ -45,7 +50,7 @@ guard.check_text("a prompt, before it is run").rules
 
 The weights (8.9 GB) are not in the image. On its first start the server fetches them from the Hub at a pinned commit into the `/models/singguard` volume, checks every file against the sha256 pinned in `argus_retina.singguard`, and refuses a file that doesn't match; later starts need no network. It loads in 4-bit (bitsandbytes, about 3.5 GB of VRAM); `SINGGUARD_QUANT=bf16` loads it in full precision (about 9 GB). Images are shrunk to 1536 px on the long side before the model sees them.
 
-It holds VRAM, so argus-iris places it and can unload it: `POST /admin/unload` (and `/admin/evict`, the same here: a 4-bit model can't move to the CPU) and `/admin/wake`, behind `Authorization: Bearer $ARGUS_ADMIN_TOKEN` when that is set. While a check runs they answer `409`. After an unload the next check loads the model again.
+It holds VRAM, so argus-iris places it and can unload it: `POST /admin/unload` and `/admin/wake` (`/admin/evict` answers `501`: a 4-bit model can't move to the CPU, so there is nothing to evict to), behind `Authorization: Bearer $ARGUS_ADMIN_TOKEN`. With no token set they are closed and answer `503`; `ARGUS_ADMIN_INSECURE=1` opens them without one, for local development only (a token that is set is still required). While a check runs they answer `409`. After an unload the next check loads the model again.
 
 It takes a GPU lease around its startup load and each check. `ARGUS_GPU_BROKER_URL` (with `ARGUS_GPU_BROKER_TOKEN`) asks argus-iris, and is all the broker needs. Unset, no lease is taken; `ARGUS_GPU_COORDINATOR` (`none` or `lease`) overrides the URL. With a broker URL the server also registers its `gpu-tenant.yaml` (in the image at `/app/gpu-tenant.yaml`) at startup, keeps it registered and signs off on shutdown, sending `ARGUS_ADMIN_TOKEN` for the admin routes. Iris finds the container through its node agent (`container: singguard`, compose's service) and calls the port it publishes, so publish it where the broker can reach it (`RETINA_BIND`), not on `127.0.0.1`. A down broker never delays startup. When the broker can't be reached, the lease falls back to the host lock file in `ARGUS_GPU_LOCK_DIR` (`/tmp/argus-gpu`), shared with the suite's other GPU services. **SingGuard runs as a non-root user, so it can only create that lock file if the directory is writable.** Docker creates a missing bind-mount directory as root with mode 755, so create it first, world-writable and sticky. Once the file exists, cortex makes it `0666`, so every user can lock it:
 
@@ -121,7 +126,7 @@ nn.info().detector          # "640m"
 nn.check(image_bytes)       # detections, labels, exposed_score
 ```
 
-Settings, all optional: `NUDENET_RESOLUTION` (640), `ERAX_CONF` (0.2), `ERAX_IOU` (0.3), `WATERMARK_CONF` (0.2, a reporting floor below curator's own `min_conf`), `WATERMARK_IOU` (0.5), `WATERMARK_IMGSZ` (1024), `OCR_MIN_SCORE` (0.5: lines read with less confidence are dropped), `ARGUS_RETINA_MAX_PIXELS` (2**27: a larger image is a 422, refused from its header before it is decoded). SingGuard: `SINGGUARD_QUANT` (`4bit` or `bf16`), `SINGGUARD_MAX_NEW_TOKENS` (2048, the reasoning modes' budget), `SINGGUARD_MAX_NEW_TOKENS_FAST` (256), `SINGGUARD_FORCE_THINKING` (judge every check in one mode, whatever it asks for), `ARGUS_ADMIN_TOKEN`. Faces: `FACES_PACK` (`buffalo_l`), `FACES_DET_THRESH` (0.5), `FACES_GPU_MEM_LIMIT_MB` (1024, per CUDA session).
+Settings, all optional: `NUDENET_RESOLUTION` (640), `ERAX_CONF` (0.2), `ERAX_IOU` (0.3), `WATERMARK_CONF` (0.2, a reporting floor below curator's own `min_conf`), `WATERMARK_IOU` (0.5), `WATERMARK_IMGSZ` (1024), `OCR_MIN_SCORE` (0.5: lines read with less confidence are dropped), `ARGUS_RETINA_MAX_PIXELS` (2**27: a larger image is a 422, refused from its header before it is decoded). SingGuard: `SINGGUARD_QUANT` (`4bit` or `bf16`), `SINGGUARD_MAX_NEW_TOKENS` (2048, the reasoning modes' budget), `SINGGUARD_MAX_NEW_TOKENS_FAST` (256), `SINGGUARD_FORCE_THINKING` (judge every check in one mode, whatever it asks for), `ARGUS_ADMIN_TOKEN`, `ARGUS_ADMIN_INSECURE` (`1` opens `/admin/*` while no token is set; faces reads both too). Faces: `FACES_PACK` (`buffalo_l`), `FACES_DET_THRESH` (0.5), `FACES_GPU_MEM_LIMIT_MB` (1024, per CUDA session).
 
 ## Licence
 
