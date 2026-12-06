@@ -5,6 +5,10 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ## [Unreleased]
 
+### Fixed
+
+- **The suite-file mount's docs say what a host without `/etc/argus` gets** (#59). Rootful Docker creates the directory, empty and root-owned, and SingGuard and faces start with no suite settings; rootless Docker and Docker Desktop can't, and the containers fail to create until it exists. 0.4.0 said such a host still starts.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added
