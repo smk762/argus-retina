@@ -114,11 +114,13 @@ services:
       - ARGUS_GPU_BROKER_FALLBACK=${ARGUS_GPU_BROKER_FALLBACK:-lease}
       - ARGUS_GPU_LEASE_PATH=/run/argus-gpu/argus-gpu.lock
       - ARGUS_GPU_LEASE_TIMEOUT_S=${ARGUS_GPU_LEASE_TIMEOUT_S:-300}
-    # The suite file (argus_cortex.settings, ADR-0009): the broker URL and token, ARGUS_ADMIN_TOKEN and HF_TOKEN,
-    # written once for the host instead of in each repo's .env. The host file is /etc/argus/suite.env, owned by root,
-    # group argus (gid 8120), mode 640; `python -m argus_cortex.settings --container` prints the host steps. The
-    # directory is mounted, not the file, so a replaced file reaches the running container and a host without it
-    # still starts. A value set above still wins.
+    # The suite file (argus_cortex.settings, argus-cortex ADR-0009): the broker URL and token, ARGUS_ADMIN_TOKEN and
+    # HF_TOKEN, written once for the host instead of in each repo's .env. The host file is /etc/argus/suite.env, owned
+    # by root, group argus (gid 8120), mode 640; `python -m argus_cortex.settings --container` prints the host steps.
+    # The directory is mounted, not the file, so a replaced file reaches the running container. A host without
+    # /etc/argus: rootful Docker creates it, empty and root-owned, and the container starts with no suite settings;
+    # rootless Docker and Docker Desktop can't, and the container fails to create (make the directory first, #59).
+    # A value set above still wins.
     group_add:
       - "8120"
     volumes:
