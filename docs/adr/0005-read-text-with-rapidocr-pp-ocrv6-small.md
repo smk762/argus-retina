@@ -38,7 +38,11 @@ Run on CPU over 31 images with hand-checked text (69 phrases) (#6):
 - `argus-retina-ocr` runs RapidOCR 3.10.0 on ONNX Runtime, with the PP-OCRv6 small detector and recogniser and the
   direction classifier pinned by release URL and sha256 (#6).
 - `POST /infer` answers one detection per line, in reading order, as `{"class": "text", "score", "box", "text"}`. Lines
-  below `OCR_MIN_SCORE` (0.5) are dropped (#6).
+  below `OCR_MIN_SCORE` (0.5) are dropped (#6). That floor is RapidOCR's own `text_score` default, the engine's
+  recognition cut, not a verdict: it applies only to the OCR image's `text` lines, `/health` reports it as
+  `min_score`, and a deployment can lower it. Callers apply their own stricter threshold on `score`; one that needs
+  lines below the floor has to ask for a lower `OCR_MIN_SCORE`, since an empty answer can't tell "no text" from "text
+  under the floor".
 - The client is `argus_cortex.moderation.OcrClient`, and it compares without case, spaces or punctuation
   (argus-cortex#150, per #5).
 
@@ -47,11 +51,14 @@ Run on CPU over 31 images with hand-checked text (69 phrases) (#6):
 - Good: lens can check text without loading Florence, and the model never invents a string (#5, #6).
 - Bad: words sometimes run together ("enriBequerel"), large ornate text can go unread, and two facing pages interleave
   line by line, because reading order follows rows (#6).
+- Bad: the server-side floor means a caller can't go below 0.5 per request. That is a threshold inside retina, an
+  exception to ADR-0001's rule, kept as the engine's default (#6 compared models at it, not below it).
 
 ## When to revisit
 
 Not recorded. A model that finds more phrases at a similar CPU time without making up text would be the trigger the
-comparison in #6 implies.
+comparison in #6 implies. A caller that needs lines under 0.5 is the trigger to drop the floor to 0 and let
+`OcrClient` threshold instead.
 
 ## Sources
 

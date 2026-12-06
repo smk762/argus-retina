@@ -22,8 +22,8 @@ order within a class; none is pre-empted once it starts. No header is ``interact
 An image that holds VRAM (``Resident(..., device="gpu")``) also serves argus-cortex's resident admin routes,
 ``POST /admin/unload``, ``/admin/evict`` and ``/admin/wake``, behind ``Authorization: Bearer $ARGUS_ADMIN_TOKEN``
 (closed with a 503 while the token is unset, unless ``ARGUS_ADMIN_INSECURE=1`` opens them for local development, as
-argus-echo's engines do). They answer ``ResidentActionReply``, or 409
-``ResidentBusyReply`` while work runs. After an unload the next request loads the model again.
+argus-echo's engines do). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
+runs; evict answers 501, as there is no CPU stage to evict to. After an unload the next request loads the model again.
 
 Moved from argus-cull's ``sidecar-common/sidecar.py`` (argus-cortex#88).
 """
@@ -561,8 +561,9 @@ def admin_insecure() -> bool:
 def add_admin_routes(app: FastAPI, resident: Resident) -> None:
     """``/admin/unload``, ``/admin/evict`` and ``/admin/wake`` (argus-cortex's resident contract).
 
-    Evict is an unload here: a GPU model on this server has no CPU stage to keep it warm in (a 4-bit bitsandbytes
-    model can't move to the CPU), so a manifest declares only ``unload_path`` and ``warm_path``.
+    Cortex's evict moves a model to a CPU stage and keeps it warm; a GPU model on this server has none (a 4-bit
+    bitsandbytes model can't move to the CPU). So ``/admin/evict`` refuses with 501 and changes nothing, rather than
+    unloading under a name that promises a warm model, and a manifest declares only ``unload_path`` and ``warm_path``.
     """
     from argus_cortex.auth import bearer  # noqa: PLC0415 - CPU images need no admin
 
@@ -590,7 +591,13 @@ def add_admin_routes(app: FastAPI, resident: Resident) -> None:
         return route
 
     app.add_api_route("/admin/unload", act(resident.unload), methods=["POST"], dependencies=admin)
-    app.add_api_route("/admin/evict", act(resident.unload), methods=["POST"], dependencies=admin)
+
+    async def evict() -> Any:
+        raise HTTPException(
+            status_code=501, detail=f"{resident.name} has no CPU stage to evict to: POST /admin/unload frees the card"
+        )
+
+    app.add_api_route("/admin/evict", evict, methods=["POST"], dependencies=admin)
     app.add_api_route("/admin/wake", act(resident.wake), methods=["POST"], dependencies=admin)
 
 

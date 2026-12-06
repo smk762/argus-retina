@@ -50,6 +50,11 @@ Without that limit, a shared detector repo picks up thresholds and selection, an
   NudeNet `/infer` shape".
 - Thresholds, verdicts and selection stay with the callers: curator keeps the face decisions and the under-18 rule
   (#10, #25), and the synthetic and C2PA callers "keep the cutoff and the verdict" (#26).
+- SingGuard is the one model whose output is itself a safe/unsafe reading: `POST /api/guard/check` answers `{safe,
+  verdict, rule, ...}`. That is the model's classification against a policy text the caller sends, parsed from its
+  generation (`argus_retina.guard`); retina adds no threshold of its own and acts on nothing. The policy and what to
+  do with the reading stay with the callers (#9; `singguard`'s docstring). An unreadable generation is reported as
+  unsafe with no rule, so a parse failure is never a pass (`guard.parse_generation`).
 - The clients live in `argus_cortex.moderation` (`NudeNetClient`, `SingGuardClient`, `OcrClient`) and speak HTTP only
   (argus-cortex#88; #5).
 

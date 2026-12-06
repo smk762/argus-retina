@@ -353,11 +353,22 @@ def test_unload_frees_the_model_and_wake_loads_it_again():
     r.load()
     reply = ResidentActionReply.model_validate(c.post("/admin/unload").json())
     assert reply.model_state == "unloaded" and reply.unloaded is True and released == [1]
-    again = ResidentActionReply.model_validate(c.post("/admin/evict").json())  # evict is an unload here
+    again = ResidentActionReply.model_validate(c.post("/admin/unload").json())
     assert again.unloaded is False and released == [1]
     woke = ResidentActionReply.model_validate(c.post("/admin/wake").json())
     assert woke.model_state == "gpu" and woke.unloaded is None and loads == [1, 1]
     assert c.post("/admin/wake").status_code == 200 and loads == [1, 1]  # already loaded: nothing to do
+
+
+def test_evict_refuses_and_leaves_the_model_loaded():
+    # Cortex's evict keeps the model warm on a CPU stage. There is none here, so an evict that unloaded would tell the
+    # broker the model is still warm when it is gone.
+    released = []
+    c, r = gpu_client(released=released)
+    r.load()
+    resp = c.post("/admin/evict")
+    assert resp.status_code == 501 and "/admin/unload" in resp.json()["detail"]
+    assert r.state == "gpu" and released == []
 
 
 def test_a_release_failure_still_leaves_the_model_unloaded(caplog):

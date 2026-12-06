@@ -20,8 +20,10 @@ decision.
 
 - The servers can't drop the AGPL imports: serving those detectors is what they're for (argus-cortex#88; #8).
 - Callers (cortex, the stages, playact-engine) have to stay MIT (argus-cortex#88).
-- AGPL §13 applies to network use. The recorded way to meet it is to build images from tagged commits of the public
-  repo and have `/health` name the source commit (argus-cortex#88).
+- AGPL §13 applies to network use: users who interact with a modified program over a network must be offered its
+  Corresponding Source. The mitigation recorded in argus-cortex#88 is to build images from tagged commits of the public
+  repo and have `/health` name the source commit. That covers an unmodified image only, and only while the public repo
+  stays reachable; it is a stated risk, not a settled requirement. No legal review of it is recorded.
 
 ## Considered options
 
@@ -37,8 +39,9 @@ decision.
   (argus-cortex#88; `CLAUDE.md` "Licence").
 - Nothing goes to PyPI, so nothing outside the repo can import a retina module (`CLAUDE.md` "CI / release").
 - Every published image is built from a tagged commit, and `/health` names that commit (argus-cortex#88; #34, `build`).
-- Each in-process AGPL import carries a reasoned `# nosemgrep: agpl-import` marker, and a test keeps the markers and the
-  licence field (#8; `INVARIANTS.md`).
+- Each in-process AGPL import carries a reasoned `# nosemgrep: agpl-import` marker, and
+  `test_images::test_agpl_imports_are_marked_as_served_over_http_from_an_agpl_repo` keeps the markers and the
+  `pyproject.toml` licence field (#8; `INVARIANTS.md`).
 - `copier update` puts the template's MIT `LICENSE` and licence fields back. Those hunks are rejected every time
   (#8; `CLAUDE.md` "Licence").
 
@@ -46,11 +49,12 @@ decision.
 
 - Good: the licence matches the code, which argus-cull's sidecars did not (argus-cortex#88).
 - Bad: code copied out of retina, rather than called over HTTP, inherits AGPL. Anyone who runs a modified retina for
-  their users must publish their changes (argus-cortex#88).
+  their users must publish their changes (argus-cortex#88). A `/health` commit names only the public source: a
+  deployment with local patches has to publish those patches itself, and nothing here checks that it does.
 - Bad: SingGuard, faces, synthetic and C2PA import nothing AGPL but are AGPL anyway, because they live here
   (argus-cortex#88, option 2).
-- Gap: only the `pyproject.toml` licence is tested. Nothing checks `LICENSE` or that cortex's clients import nothing from
-  here (`CLAUDE.md` "Must never happen (gaps)", #45).
+- Gap: the markers and the `pyproject.toml` licence are tested (the test above); nothing checks `LICENSE`, or that
+  cortex's clients import nothing from here (`CLAUDE.md` "Must never happen (gaps)", #45).
 
 ## When to revisit
 
