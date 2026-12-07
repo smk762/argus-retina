@@ -180,14 +180,28 @@ def pinned(monkeypatch):
     served = dict(files)
     downloads = []
 
-    def snapshot_download(repo, *, revision, local_dir, allow_patterns):
+    def snapshot_download(repo, *, revision, local_dir, allow_patterns, token=None):
         downloads.append((repo, revision, sorted(allow_patterns)))
+        snapshot_download.tokens.append(token)
         local_dir.mkdir(parents=True, exist_ok=True)
         for name, data in served.items():
             (local_dir / name).write_bytes(data)
 
+    snapshot_download.tokens = []  # the token= each download was given
     monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
     return served, downloads
+
+
+def test_hf_token_from_the_suite_file_goes_to_the_fetch_not_the_environment(pinned, tmp_path, monkeypatch):
+    """The token is handed to the one download that needs it, never copied into os.environ for the whole process."""
+    suite = tmp_path / "suite.env"
+    suite.write_text("HF_TOKEN=hf_from_suite\n")
+    suite.chmod(0o600)
+    monkeypatch.setenv("ARGUS_ENV_FILE", str(suite))
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    singguard.weights(tmp_path / "models")
+    assert sys.modules["huggingface_hub"].snapshot_download.tokens == ["hf_from_suite"]
+    assert "HF_TOKEN" not in os.environ
 
 
 def test_weights_are_fetched_once_at_the_pinned_revision_and_checked(pinned, tmp_path):

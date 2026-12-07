@@ -5,9 +5,17 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ## [Unreleased]
 
+### Changed
+
+- **Compose no longer passes `ARGUS_ADMIN_INSECURE` through** to SingGuard or faces, so a stray value in `.env` can't open `/admin/*` with no token. Set it in a compose override file for local development. A GPU image that starts with the routes open that way now logs a warning.
+- **SingGuard hands `HF_TOKEN` to its weight fetch** (`snapshot_download(token=...)`, from the environment or the suite file) instead of copying it into the process environment with `settings.apply`.
+- **The README says which routes are open.** A new "Network exposure" section gives each service's default bind and port. It says that `RETINA_BIND` applies to all eight services, and that only `/admin/*` takes a token. So a non-loopback bind needs a network boundary, the GPU images included.
+
 ### Fixed
 
-- **The suite-file mount's docs say what a host without `/etc/argus` gets** (#59). Rootful Docker creates the directory, empty and root-owned, and SingGuard and faces start with no suite settings; rootless Docker and Docker Desktop can't, and the containers fail to create until it exists. 0.4.0 said such a host still starts.
+- **0.4.0 broke SingGuard and faces on a rootless Docker or Docker Desktop host without `/etc/argus`.** The release note said such a host still starts, but the containers fail to create there (#59). Rootful Docker creates the directory, empty and root-owned, and the containers start with no suite settings. On the other hosts, make the directory, or point the new `ARGUS_SUITE_DIR` at any directory that exists: compose mounts it in place of `/etc/argus`.
+- **A GPU model's load failure stays on `/health`.** A refused lease on the next request no longer replaces the reason (an out-of-memory load, say) with the lease's. `/admin/unload` on a model that never loaded no longer clears the failure and reports `unloaded`, which read as ready.
+- **A cancelled `/infer` waiter raises `CancelledError`.** When a release had already skipped its cancelled turn, the waiter's cleanup raised `ValueError` instead.
 
 ## [0.4.0] - 2026-12-06
 

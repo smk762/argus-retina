@@ -872,12 +872,16 @@ def test_infer_refuses_an_unknown_priority_with_a_400():
 def test_the_healthcheck_takes_only_a_port_number_from_the_environment(port, monkeypatch):
     from argus_retina import healthcheck
 
+    opened: list[object] = []  # recorded, not raised: a broad except in main() could swallow a raise
+
     def urlopen(*a, **k):
-        raise AssertionError("opened a URL")
+        opened.append(a)
+        raise OSError("unreachable")
 
     monkeypatch.setenv("PORT", port)
     monkeypatch.setattr(healthcheck.urllib.request, "urlopen", urlopen)
     assert healthcheck.main() == 1
+    assert opened == []  # "８０" too: fullwidth digits pass str.isdigit and int(), but not str.isascii
 
 
 # --- /infer takes its place in line before a worker thread -----------------------------------------------------------
@@ -970,3 +974,65 @@ def test_a_refused_startup_lease_keeps_the_reason_a_request_s_load_failed():
     r._lease = lease
     r.load_leased()
     assert r.state == "error" and "CUDA out of memory" in r.error
+
+
+def test_a_waiter_cancelled_after_a_release_skipped_its_turn_still_raises_cancelled_error():
+    """A cancel cancels the waiter's turn at once; a release() before the waiter resumes pops that turn and skips it.
+    The waiter's cleanup then removed an entry no longer in the heap: ValueError in place of CancelledError."""
+
+    async def scenario() -> None:
+        gate = sidecar.AsyncPriorityGate()
+        await gate.acquire()
+        waiter = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        assert gate.waiting()["interactive"] == 1
+        waiter.cancel()
+        gate.release()  # before the waiter runs again
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert gate.waiting()["interactive"] == 0
+        await asyncio.wait_for(gate.acquire(), 1)  # the gate was freed, not left held
+        gate.release()
+
+    asyncio.run(scenario())
+
+
+def test_a_refused_lease_keeps_the_reason_a_load_failed():
+    leases = Leases()
+    r = Resident(
+        "Guard", lambda: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")), {}, device="gpu", lease=leases
+    )
+    r.load_leased()
+    assert r.state == "error" and "CUDA out of memory" in r.error
+    leases.refuse = TimeoutError("broker queue full")
+    with pytest.raises(NotReady, match="broker queue full"):
+        r.detect([b"x"])
+    assert r.state == "error" and "CUDA out of memory" in r.error  # the refusal is not why the model is missing
+    assert "CUDA out of memory" in r.health()["error"]
+
+
+def test_unloading_a_model_that_failed_to_load_keeps_the_failure():
+    c, r = gpu_client(lambda: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")))
+    r.load()
+    assert r.state == "error"
+    body = c.post("/admin/unload").json()
+    assert body["unloaded"] is False and body["model_state"] == "error"
+    assert "CUDA out of memory" in r.error and not r.ready
+    assert c.get("/health").json()["status"] == "degraded"
+
+
+def test_an_open_admin_switch_is_logged_at_startup(caplog, monkeypatch):
+    _, r = gpu_client()  # the fixture sets ARGUS_ADMIN_INSECURE=1 with no token
+    with caplog.at_level("WARNING"), TestClient(create_app(r, load=False)):
+        pass
+    assert "ARGUS_ADMIN_INSECURE" in caplog.text
+    caplog.clear()
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "s3cret")  # a token is required anyway: nothing is open
+    with caplog.at_level("WARNING"), TestClient(create_app(r, load=False)):
+        pass
+    assert "ARGUS_ADMIN_INSECURE" not in caplog.text
+    monkeypatch.delenv("ARGUS_ADMIN_TOKEN")
+    cpu = Resident("NudeNet", lambda: lambda images: [[] for _ in images], {})
+    with caplog.at_level("WARNING"), TestClient(create_app(cpu, load=False)):
+        pass
+    assert "ARGUS_ADMIN_INSECURE" not in caplog.text  # a CPU image serves no admin routes
