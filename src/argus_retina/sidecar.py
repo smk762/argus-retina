@@ -11,7 +11,9 @@ image runs (``model`` and whatever else it names, e.g. ``resolution``, which ``N
 ``wire``, ``checks``, ``build`` (the commit) and ``peer`` (``ARGUS_PEER``, which compose sets to the container's
 ``argus.peer`` label). It always answers 200, as it did before: ``status`` is ``degraded`` (the ``model`` check) while
 the model loads or after it failed to, and ``ok`` once a request would be served. ``503`` and ``starting`` are not
-used, because argus-iris and ``NudeNetClient.info()`` read the body while the model loads.
+used, because argus-iris and ``NudeNetClient.info()`` read the body while the model loads. A GPU model that failed to
+load stays ``degraded`` (and the HEALTHCHECK unhealthy) although each request still tries to load it again
+(``Resident.accepting``): a request may be served, but none is until a load succeeds.
 
 The model loads on a background thread at startup, so ``/health`` answers ``loading`` (then ``cpu`` or ``gpu``, or
 ``error``) instead of the port staying closed. ``/infer`` answers 503 until it is loaded. One inference runs at a time.
@@ -24,6 +26,8 @@ An image that holds VRAM (``Resident(..., device="gpu")``) also serves argus-cor
 (closed with a 503 while the token is unset, unless ``ARGUS_ADMIN_INSECURE=1`` opens them for local development, as
 argus-echo's engines do). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
 runs; evict answers 501, as there is no CPU stage to evict to. After an unload the next request loads the model again.
+Only the admin routes take a token: ``/infer``, ``/health`` and each image's own route answer anyone who can reach the
+port, so publish it only where every host that can reach it may use it.
 
 Moved from argus-cull's ``sidecar-common/sidecar.py`` (argus-cortex#88).
 """
@@ -192,7 +196,7 @@ class AsyncPriorityGate:
         except BaseException:
             if turn.done() and not turn.cancelled():
                 self.release()  # handed the gate as it was cancelled: pass it on
-            else:
+            elif entry in self._waiting:  # a release() may have popped and skipped it already
                 self._waiting.remove(entry)
                 heapq.heapify(self._waiting)
             raise
@@ -397,11 +401,14 @@ class Resident:
                 except NotReady as exc:
                     # ``_leased`` refused before the body ran. A NotReady from the body (the model isn't there) keeps
                     # the state the load recorded; a startup load already in progress is left alone.
-                    if not entered and self.state != "loading":
+                    if not entered and self.state not in ("loading", "error"):
                         self.log.warning("%s", exc)
                         self.error = str(exc)[:500]
-                        if self._model is None and self.state != "error":
+                        if self._model is None:
                             self.state = "unloaded"
+                    elif not entered and self.state == "error":
+                        # A failed load keeps its reason on /health: the refusal is not why the model is missing.
+                        self.log.warning("%s", exc)
                     raise
             finally:
                 self._lock.release()
@@ -433,7 +440,8 @@ class Resident:
         """Drop the model and free what it held. True when something was freed, False when it was already unloaded.
 
         A CPU image never unloads: the call returns False and the model stays, so the next request is still served.
-        Raises ``Busy`` while work runs or waits, and ``NotReady`` while a GPU model is loading.
+        Raises ``Busy`` while work runs or waits, and ``NotReady`` while a GPU model is loading. A model that failed to
+        load has nothing to free: it stays ``error``, with its reason, so ``/health`` still reports the failure.
 
         The state is ``unloaded`` before ``release`` runs. A failure there (``torch.cuda.empty_cache``) is logged; the
         model stays dropped, and the next request loads it again.
@@ -449,7 +457,8 @@ class Resident:
                 if self._busy:  # a request waiting for the lock counts: it was accepted
                     raise Busy(self._busy)
                 freed, self._model = self._model is not None, None
-                self.state, self.error = "unloaded", ""
+                if freed or self.state != "error":  # nothing freed from a failed load: its failure stays reported
+                    self.state, self.error = "unloaded", ""
                 if freed and self._release is not None:
                     try:
                         self._release()
@@ -543,6 +552,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
+        if resident.device == "gpu":
+            warn_if_admin_open(resident.log)
         if load:
             resident.start()
         gpu = coordinator_or_none(coordinator, resident.log) if coordinator is not None else None
@@ -613,6 +624,22 @@ def create_app(
 def admin_insecure() -> bool:
     """Whether ``ARGUS_ADMIN_INSECURE`` opens the admin routes while no ``ARGUS_ADMIN_TOKEN`` is set."""
     return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def warn_if_admin_open(log: logging.Logger) -> bool:
+    """Say loudly at startup that ``ARGUS_ADMIN_INSECURE`` leaves the admin routes open to anyone. True when it does.
+
+    The switch is still read on every request; this only makes a stray value visible in the log.
+    """
+    from argus_cortex import settings  # noqa: PLC0415 - CPU images serve no admin routes
+
+    if not admin_insecure() or settings.get("ARGUS_ADMIN_TOKEN"):
+        return False
+    log.warning(
+        "ARGUS_ADMIN_INSECURE is set and ARGUS_ADMIN_TOKEN is not: /admin/unload and /admin/wake answer anyone who "
+        "can reach this port. For local development only."
+    )
+    return True
 
 
 def add_admin_routes(app: FastAPI, resident: Resident) -> None:

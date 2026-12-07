@@ -25,13 +25,44 @@ def test_each_image_has_a_valid_cpu_only_tenant_manifest(image):
     assert m.residents == () and all(k.vram_mb == 0 for k in m.kinds)  # CPU images hold no VRAM
 
 
+def instructions(dockerfile: str) -> list[str]:
+    """The Dockerfile's instructions, one per line: comment lines dropped first, as Docker does, then continuations
+    joined, so a commented-out or half-written line never counts."""
+    text = "\n".join(ln for ln in dockerfile.splitlines() if not ln.lstrip().startswith("#"))
+    text = re.sub(r"\\[ \t]*\n", " ", text)
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def has(dockerfile: str, pattern: str) -> bool:
+    """Whether a whole instruction matches *pattern* (anchored at both ends; the keyword in any case)."""
+    return any(re.fullmatch(pattern, line, re.IGNORECASE) for line in instructions(dockerfile))
+
+
+def env_sets(dockerfile: str, name: str, value: str) -> bool:
+    """Whether an ENV instruction sets *name* to exactly *value* (``NAME=value``, the form these images use)."""
+    return has(dockerfile, rf"ENV\s+(.*\s)?{name}={re.escape(value)}(\s.*)?")
+
+
+def dockerignore_entries() -> list[str]:
+    lines = (ln.strip() for ln in (ROOT / ".dockerignore").read_text().splitlines())
+    return [ln for ln in lines if ln and not ln.startswith("#")]
+
+
+def test_the_dockerfile_checks_ignore_comments_and_match_whole_instructions():
+    text = "FROM x\n# USER retina\n#VOLUME /models/insightface\nUSER retina-root\nENV A=1 \\\n    HOME=/tmp/x\n"
+    assert not has(text, r"USER\s+retina") and not has(text, r"VOLUME\s+/models/insightface")
+    assert not env_sets(text, "HOME", "/tmp") and env_sets(text, "HOME", "/tmp/x") and env_sets(text, "A", "1")
+    assert not env_sets("ENV CUDA_VISIBLE_DEVICES=0", "CUDA_VISIBLE_DEVICES", "")
+    assert env_sets("ENV A=1 \\\n    CUDA_VISIBLE_DEVICES= \\\n    B=2", "CUDA_VISIBLE_DEVICES", "")
+
+
 @pytest.mark.parametrize("image", IMAGES)
 def test_each_dockerfile_runs_its_module_on_the_cpu(image):
     text = (ROOT / "images" / image / "Dockerfile").read_text()
-    assert f"argus_retina.{image}:app" in text
-    assert "CUDA_VISIBLE_DEVICES= " in text or "CUDA_VISIBLE_DEVICES= \\" in text
-    assert "ARGUS_RETINA_COMMIT=${COMMIT}" in text  # /health names the source (AGPL section 13)
-    assert "USER retina" in text
+    assert has(text, rf"CMD\s+\[.*\"argus_retina\.{image}:app\".*\]")
+    assert env_sets(text, "CUDA_VISIBLE_DEVICES", "")
+    assert env_sets(text, "ARGUS_RETINA_COMMIT", "${COMMIT}")  # /health names the source (AGPL section 13)
+    assert has(text, r"USER\s+retina")
 
 
 def test_nudenet_weights_are_pinned_the_same_in_the_dockerfile_and_makefile():
@@ -97,7 +128,7 @@ def test_the_watermark_image_bakes_in_no_weights():
     text = (ROOT / "images" / "watermark" / "Dockerfile").read_text()
     assert fetched_weights(text) == []
     assert "WATERMARK_MODEL=/models/watermark.pt" in text
-    assert "images/watermark/weights" in (ROOT / ".dockerignore").read_text()
+    assert "images/watermark/weights" in dockerignore_entries()
 
 
 @pytest.mark.parametrize("module", ["nudenet", "erax", "watermark"])
@@ -224,13 +255,13 @@ def test_a_gpu_manifest_names_only_routes_its_server_serves(image):
 
 def active_requirements(text: str) -> list[str]:
     """requirements.txt's requirement lines: no comments, blank lines or trailing ``# ...``."""
-    lines = (line.split(" #", 1)[0].strip() for line in text.splitlines())
+    lines = (re.split(r"\s+#", line, maxsplit=1)[0].strip() for line in text.splitlines())
     return [line for line in lines if line and not line.startswith("#")]
 
 
 def test_active_requirements_skip_comments():
-    text = "# argus-cortex[remote,gpu,yaml]==0.18.0\n\nfastapi==0.1  # pinned\n"
-    assert active_requirements(text) == ["fastapi==0.1"]
+    text = "# argus-cortex[remote,gpu,yaml]==0.18.0\n\nfastapi==0.1  # pinned\nhttpx==0.2\t# pinned too\n"
+    assert active_requirements(text) == ["fastapi==0.1", "httpx==0.2"]  # pip: any whitespace before # starts one
 
 
 @pytest.mark.parametrize("image", ["singguard", "faces"])
@@ -239,36 +270,39 @@ def test_a_gpu_image_ships_its_manifest_where_cortex_finds_it(image):
     manifest = ROOT / "images" / image / "gpu-tenant.yaml"
     assert manifest.is_file() and load_tenant_manifest(manifest).residents  # the file the COPY ships, and it parses
     text = (ROOT / "images" / image / "Dockerfile").read_text()
-    assert f"COPY images/{image}/gpu-tenant.yaml /app/gpu-tenant.yaml" in text
+    assert has(text, rf"COPY\s+images/{image}/gpu-tenant\.yaml\s+/app/gpu-tenant\.yaml")
     requirements = active_requirements((ROOT / "images" / image / "requirements.txt").read_text())
     assert [r for r in requirements if r.startswith("argus-cortex[remote,gpu,yaml]==0.18.")], requirements
 
 
-def test_the_faces_image_bakes_in_no_weights_and_runs_on_the_gpu():
-    # buffalo_l is not redistributable; MiVOLO's ONNX is mounted from curator's converter.
+def test_the_faces_image_bakes_in_no_weights_and_is_built_for_the_gpu():
+    # buffalo_l is not redistributable; MiVOLO's ONNX is mounted from curator's converter. What runs on the card is
+    # only seen in the image: this checks what the Dockerfile declares (no CUDA_VISIBLE_DEVICES, ORT's CUDA build).
     text = (ROOT / "images" / "faces" / "Dockerfile").read_text()
+    steps = "\n".join(instructions(text))
     assert fetched_weights(text) == []
-    assert "argus_retina.faces:app" in text and "VOLUME /models/insightface" in text
-    assert "ARGUS_RETINA_COMMIT=${COMMIT}" in text and "USER retina" in text
-    assert "CUDA_VISIBLE_DEVICES=" not in text
-    assert "onnxruntime-gpu==1.20.2" in text
+    assert has(text, r'CMD\s+\[.*"argus_retina\.faces:app".*\]') and has(text, r"VOLUME\s+/models/insightface")
+    assert env_sets(text, "ARGUS_RETINA_COMMIT", "${COMMIT}") and has(text, r"USER\s+retina")
+    assert not re.search(r"\bCUDA_VISIBLE_DEVICES\b", steps)
+    assert re.search(r"pip install .*\bonnxruntime-gpu==1\.20\.2\b", steps)
     # ORT 1.20 links CUDA 12 and cuDNN 9 without installing them: the image ships NVIDIA's wheels and their lib/ dirs
     reqs = (ROOT / "images" / "faces" / "requirements.txt").read_text()
     for lib in ("cuda_runtime", "cuda_nvrtc", "cublas", "cufft", "curand", "cudnn"):
         assert re.search(rf"nvidia-{lib.replace('_', '-')}-cu12==[\d.]+", reqs)
-        assert f"site-packages/nvidia/{lib}/lib" in text
-    assert "images/faces/weights" in (ROOT / ".dockerignore").read_text()
+        assert f"site-packages/nvidia/{lib}/lib" in steps
+    assert "images/faces/weights" in dockerignore_entries()
 
 
 def test_the_singguard_image_bakes_in_no_weights_and_runs_its_module():
     # 8.9 GB: fetched at runtime into a volume and checked against singguard.FILES (argus-retina#9)
     text = (ROOT / "images" / "singguard" / "Dockerfile").read_text()
     assert fetched_weights(text) == []
-    assert "argus_retina.singguard:app" in text and "VOLUME /models/singguard" in text
-    assert "ARGUS_RETINA_COMMIT=${COMMIT}" in text and "USER retina" in text
-    assert "CUDA_VISIBLE_DEVICES=" not in text  # the one image that takes a GPU
-    assert "HOME=/tmp" in text  # the user has no home, and Triton writes its cache there
-    assert re.search(r"torch==[\d.]+ torchvision==[\d.]+ --index-url https://download\.pytorch\.org/whl/cu\d+", text)
+    steps = "\n".join(instructions(text))
+    assert has(text, r'CMD\s+\[.*"argus_retina\.singguard:app".*\]') and has(text, r"VOLUME\s+/models/singguard")
+    assert env_sets(text, "ARGUS_RETINA_COMMIT", "${COMMIT}") and has(text, r"USER\s+retina")
+    assert not re.search(r"\bCUDA_VISIBLE_DEVICES\b", steps)  # a GPU image: the card stays visible
+    assert env_sets(text, "HOME", "/tmp")  # the user has no home, and Triton writes its cache there
+    assert re.search(r"torch==[\d.]+ torchvision==[\d.]+ --index-url https://download\.pytorch\.org/whl/cu\d+", steps)
 
 
 def test_every_image_is_built_by_ci_released_and_in_the_makefile():
@@ -322,6 +356,13 @@ def test_the_gpu_images_mount_the_suite_file_directory_readable_by_its_group():
     services = _compose()
     for name in ("singguard", "faces"):
         svc = services[name]
-        assert "/etc/argus:/etc/argus:ro" in svc["volumes"], name
+        # ARGUS_SUITE_DIR: a rootless or Docker Desktop host without /etc/argus points it at a directory that exists
+        assert "${ARGUS_SUITE_DIR:-/etc/argus}:/etc/argus:ro" in svc["volumes"], name
         assert str(SUITE_GID) in [str(g) for g in svc["group_add"]], name
         assert not any("suite.env" in str(v) for v in svc["volumes"]), name  # never the file itself
+
+
+def test_compose_never_passes_the_insecure_admin_switch_through():
+    """ARGUS_ADMIN_INSECURE opens /admin/* with no token: a stray value in .env must not reach a container."""
+    for name, svc in _compose().items():
+        assert not any(str(e).startswith("ARGUS_ADMIN_INSECURE") for e in svc.get("environment", [])), name
