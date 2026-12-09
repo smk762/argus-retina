@@ -127,8 +127,9 @@ services:
     volumes:
       - ${ARGUS_SUITE_DIR:-/etc/argus}:/etc/argus:ro
       - singguard_weights:/models/singguard
-      # The host lock every argus GPU service shares, for when the broker can't be reached.
-      - ${ARGUS_GPU_LOCK_DIR:-/tmp/argus-gpu}:/run/argus-gpu
+      # The host lock every argus GPU service shares, for when the broker can't be reached: /run/argus-gpu,
+      # root:argus 2770 (argus-cortex ADR-0014), reached through group 8120 above; see the README.
+      - ${ARGUS_GPU_LOCK_DIR:-/run/argus-gpu}:/run/argus-gpu
     gpus: all
     ports:
       - "${RETINA_BIND:-127.0.0.1}:${SINGGUARD_PORT:-8134}:8080"
@@ -174,7 +175,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - ${ARGUS_GPU_LOCK_DIR:-/tmp/argus-gpu}:/run/argus-gpu
+      - ${ARGUS_GPU_LOCK_DIR:-/run/argus-gpu}:/run/argus-gpu
     gpus: all
     ports:
       - "${RETINA_BIND:-127.0.0.1}:${FACES_PORT:-8135}:8080"

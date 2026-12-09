@@ -317,7 +317,7 @@ def test_an_unwritable_lock_dir_is_named_at_startup(tmp_path, env, warned):
         warning = singguard.lock_warning({**env, "ARGUS_GPU_LEASE_PATH": str(locked / "argus-gpu.lock")})
         assert (warning is not None) is warned
         if warned:
-            assert str(locked / "argus-gpu.lock") in warning and "1777" in warning
+            assert str(locked / "argus-gpu.lock") in warning and "2770" in warning
     finally:
         locked.chmod(0o755)
 
