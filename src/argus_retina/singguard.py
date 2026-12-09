@@ -248,7 +248,7 @@ def lock_warning(env: Mapping[str, str] = os.environ) -> str | None:
         problem = "can't be created (its directory isn't writable)"
     return (
         f"the GPU lease lock {lock} {problem} by uid {os.getuid()}, so a lease that falls back to it will be refused: "
-        "make the host's ARGUS_GPU_LOCK_DIR mode 1777 (see the README)"
+        "make the host's ARGUS_GPU_LOCK_DIR root:argus mode 2770 and join group 8120 (see the README)"
     )
 
 

@@ -7,6 +7,17 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Changed
 
+- **The GPU lock directory moves to `/run/argus-gpu`, `root:argus` mode `2770`** (#66; argus-cortex
+  [#294](https://github.com/smk762/argus-cortex/issues/294), [#316](https://github.com/smk762/argus-cortex/pull/316),
+  ADR-0014). The `singguard` and `faces` compose mounts default to it instead of `/tmp/argus-gpu`, the README's setup
+  steps make it with a tmpfiles.d line instead of `install -d -m 1777`, and the startup warning about an unwritable
+  lock names the `root:argus` `2770` layout instead of `1777`. A world-writable directory let any local account hold
+  the lock and stall every GPU job on the host; cortex still accepts one, with a warning.
+  **Upgrading:** create the directory with the tmpfiles.d line `d /run/argus-gpu 2770 root argus -` in
+  `/etc/tmpfiles.d/argus-gpu.conf` (replacing any `d /tmp/argus-gpu 1777` line), then
+  `sudo systemd-tmpfiles --create /etc/tmpfiles.d/argus-gpu.conf`. If `.env` sets `ARGUS_GPU_LOCK_DIR=/tmp/argus-gpu`,
+  change it to `/run/argus-gpu`. Every GPU service on the host (curator, lens, forge, retina) must switch together,
+  or they lock different files and stop excluding each other.
 - **Compose no longer passes `ARGUS_ADMIN_INSECURE` through** to SingGuard or faces, so a stray value in `.env` can't open `/admin/*` with no token. Set it in a compose override file for local development. A GPU image that starts with the routes open that way now logs a warning.
 - **SingGuard hands `HF_TOKEN` to its weight fetch** (`snapshot_download(token=...)`, from the environment or the suite file) instead of copying it into the process environment with `settings.apply`.
 - **The README says which routes are open.** A new "Network exposure" section gives each service's default bind and port. It says that `RETINA_BIND` applies to all eight services, and that only `/admin/*` takes a token. So a non-loopback bind needs a network boundary, the GPU images included.
