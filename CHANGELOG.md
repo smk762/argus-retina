@@ -7,6 +7,9 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Changed
 
+- **argus-cortex 0.20.0** (#66): the GPU images pin `argus-cortex[remote,gpu,yaml]==0.20.0` and the `server` and `dev` extras `>=0.20.0,<0.21` (were 0.18). With it the host GPU lease lock file is made `0660` in the `root:argus` `2770` directory above, rather than `0666`, and a lock directory every user can write to logs a warning.
+  **Upgrading:** cortex 0.19 and 0.20 refuse a suite file other users can read: `/etc/argus/suite.env` must be `root:argus` mode `640` (a root-owned `0444` file, or a `640` one in another group, is no longer read). A GPU broker on plain `http://` needs its `host:port` in `ARGUS_PLAIN_HTTP_KEY_HOSTS` (suite file) before SingGuard or faces send it the broker token; otherwise use https.
+- **Keep `HF_TOKEN` out of the suite file** (#68; argus-cortex ADR-0013). Every container that mounts `/etc/argus` can read it, `faces` included, and only SingGuard's weight fetch uses it. The README now gives it to `singguard` alone through a compose override, and the `compose.yaml` comment no longer lists it among the suite settings.
 - **The GPU lock directory moves to `/run/argus-gpu`, `root:argus` mode `2770`** (#66; argus-cortex
   [#294](https://github.com/smk762/argus-cortex/issues/294), [#316](https://github.com/smk762/argus-cortex/pull/316),
   ADR-0014). The `singguard` and `faces` compose mounts default to it instead of `/tmp/argus-gpu`, the README's setup

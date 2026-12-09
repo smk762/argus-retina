@@ -36,7 +36,19 @@ Every service is published on `127.0.0.1` by default. `RETINA_BIND` in `.env` se
 
 Compose labels each container for the suite's directory (argus-iris reads them): `argus.peer` is the name callers ask for (`nudenet`, `erax`, `watermark`, `ocr`, `synthetic`, `c2pa`, `singguard`, `faces`), with `argus.service: argus-retina`, `argus.health: /health` and `argus.port: "8080"`. A caller on argus-cortex 0.16 finds a server through `argus_cortex.peers`: its own variable, then the suite-wide `ARGUS_<PEER>_URL` (`ARGUS_NUDENET_URL`, `ARGUS_OCR_URL`, ...).
 
-Settings a host's services share (`ARGUS_GPU_BROKER_URL`, `ARGUS_GPU_BROKER_TOKEN`, `ARGUS_ADMIN_TOKEN`, `HF_TOKEN`) can live in the suite file, `/etc/argus/suite.env`, instead of this repo's `.env`. Only the GPU images read any, and a value set in the container's environment wins. `compose.yaml` mounts the directory `/etc/argus` read-only on `singguard` and `faces` and adds the containers to group `8120`, so the host file should be owned by root, group `argus` (gid 8120), mode 640; `python -m argus_cortex.settings --container` prints the host steps. A host without the directory starts with no suite settings under rootful Docker, which creates `/etc/argus` on the host, empty and owned by root. Rootless Docker and Docker Desktop can't create it, so `singguard` and `faces` fail to create there: make the directory first (`sudo mkdir /etc/argus`), even with no file in it, or set `ARGUS_SUITE_DIR` to any directory that exists (#59).
+Settings a host's services share (`ARGUS_GPU_BROKER_URL`, `ARGUS_GPU_BROKER_TOKEN`, `ARGUS_ADMIN_TOKEN`) can live in the suite file, `/etc/argus/suite.env`, instead of this repo's `.env`. Only the GPU images read any, and a value set in the container's environment wins. `compose.yaml` mounts the directory `/etc/argus` read-only on `singguard` and `faces` and adds the containers to group `8120`, so the host file should be owned by root, group `argus` (gid 8120), mode 640; `python -m argus_cortex.settings --container` prints the host steps. A host without the directory starts with no suite settings under rootful Docker, which creates `/etc/argus` on the host, empty and owned by root. Rootless Docker and Docker Desktop can't create it, so `singguard` and `faces` fail to create there: make the directory first (`sudo mkdir /etc/argus`), even with no file in it, or set `ARGUS_SUITE_DIR` to any directory that exists (#59).
+
+**Keep `HF_TOKEN` out of the suite file** (#68). Every container that mounts `/etc/argus` can read everything in `suite.env`, `faces` and its model libraries included, and only SingGuard's first-start weight fetch uses the token (argus-cortex ADR-0013: a secret one service needs goes in that service's own environment). Give it to `singguard` alone, in a compose override file beside `compose.yaml`, and use a fine-grained, read-only Hugging Face token:
+
+```yaml
+# compose.override.yaml
+services:
+  singguard:
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}   # from this repo's .env; no other service is given it
+```
+
+SingGuard reads `HF_TOKEN` from its own environment first (the suite file only as a fallback) and hands it to that one fetch. If `HF_TOKEN` is in `suite.env` today, move it to this repo's `.env` with the override above and delete the line from the suite file.
 
 Calls to `POST /infer` that wait for the model are served by the caller's `X-Argus-Priority` (`realtime`, `interactive`, `batch`, `background`; no header is `interactive`, an unknown class is a 400), in arrival order within a class, so an interactive OCR read does not wait behind a queued batch. A call that has started is never pre-empted. `/health`'s `queued` counts the waiting calls per class.
 

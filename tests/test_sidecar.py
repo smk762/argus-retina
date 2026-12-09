@@ -729,7 +729,7 @@ def _gpu_app(coordinator) -> TestClient:
 
 def test_a_gpu_image_registers_at_startup_and_signs_off(broker, monkeypatch):
     seen, coordinator = broker
-    monkeypatch.setenv("ARGUS_GPU_BROKER_URL", "http://broker.invalid:8120")
+    monkeypatch.setenv("ARGUS_GPU_BROKER_URL", "https://broker.invalid:8120")  # cortex: no token over plain http
     monkeypatch.setenv("ARGUS_GPU_BROKER_TOKEN", "caller-secret")
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "admin-secret")
     with _gpu_app(coordinator):
