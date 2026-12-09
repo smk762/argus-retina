@@ -115,8 +115,9 @@ services:
       - ARGUS_GPU_BROKER_FALLBACK=${ARGUS_GPU_BROKER_FALLBACK:-lease}
       - ARGUS_GPU_LEASE_PATH=/run/argus-gpu/argus-gpu.lock
       - ARGUS_GPU_LEASE_TIMEOUT_S=${ARGUS_GPU_LEASE_TIMEOUT_S:-300}
-    # The suite file (argus_cortex.settings, argus-cortex ADR-0009): the broker URL and token, ARGUS_ADMIN_TOKEN and
-    # HF_TOKEN, written once for the host instead of in each repo's .env. The host file is /etc/argus/suite.env, owned
+    # The suite file (argus_cortex.settings, argus-cortex ADR-0009): the broker URL and token and ARGUS_ADMIN_TOKEN,
+    # written once for the host instead of in each repo's .env. Not HF_TOKEN: faces can read the suite file too, so
+    # give the token to singguard alone in a compose override (README, #68; argus-cortex ADR-0013). The host file is /etc/argus/suite.env, owned
     # by root, group argus (gid 8120), mode 640; `python -m argus_cortex.settings --container` prints the host steps.
     # The directory is mounted, not the file, so a replaced file reaches the running container. A host without
     # /etc/argus: rootful Docker creates it, empty and root-owned, and the container starts with no suite settings;
