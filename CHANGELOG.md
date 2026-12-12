@@ -5,6 +5,10 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ## [Unreleased]
 
+### Added
+
+- **Property-based tests** (#75, [Hypothesis](https://hypothesis.readthedocs.io), a new `dev` dependency) for SingGuard's prompt neutralizing and verdict parsing, the C2PA report, both image decoders and the OCR boxes, and two model-based tests: the `Resident` lifecycle (loads, leased loads, requests, unloads and wakes, with a loader and a lease that can fail) and the two priority gates (arrivals, classes, releases, cancellations). CI runs a fixed set of examples; a local run draws new ones, and `HYPOTHESIS_PROFILE=deep` runs thousands per test. They need no GPU and no weights.
+
 ### Changed
 
 - **argus-cortex 0.20.0** (#66): the GPU images pin `argus-cortex[remote,gpu,yaml]==0.20.0` and the `server` and `dev` extras `>=0.20.0,<0.21` (were 0.18). With it the host GPU lease lock file is made `0660` in the `root:argus` `2770` directory above, rather than `0666`, and a lock directory every user can write to logs a warning.
@@ -29,6 +33,9 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 - **0.4.0 broke SingGuard and faces on a rootless Docker or Docker Desktop host without `/etc/argus`.** The release note said such a host still starts, but the containers fail to create there (#59). Rootful Docker creates the directory, empty and root-owned, and the containers start with no suite settings. On the other hosts, make the directory, or point the new `ARGUS_SUITE_DIR` at any directory that exists: compose mounts it in place of `/etc/argus`.
 - **A GPU model's load failure stays on `/health`.** A refused lease on the next request no longer replaces the reason (an out-of-memory load, say) with the lease's. `/admin/unload` on a model that never loaded no longer clears the failure and reports `unloaded`, which read as ready.
+- **SingGuard makes a role marker plain after any line break** (#75). `guard.neutralize` took a line to start only after `\n`, so a `[user]:`, `[assistant]:` or `[system]:` that followed a carriage return, a form feed or another of the line breaks `str.splitlines` knows was sent as written. Every one of them now starts a line. Markers are made plain before control tokens, so neutralizing a text twice changes nothing more.
+- **SingGuard answers 400, not 500, for a damaged image** (#75). `guard.decode_image` now raises `ValueError` for the files Pillow gives up on part-way (a GIF or TIFF cut short between frames, a PNG with a broken chunk), as it did for other unreadable images.
+- **`POST /c2pa` reports a manifest whose fields are not the type the format gives them** (#75), instead of answering 500: `assertions`, an assertion's `actions` or the validation results' `failure` that is not a list, or a `label` that is not text, is read as absent.
 - **A cancelled `/infer` waiter raises `CancelledError`.** When a release had already skipped its cancelled turn, the waiter's cleanup raised `ValueError` instead.
 
 ## [0.4.0] - 2026-12-06
