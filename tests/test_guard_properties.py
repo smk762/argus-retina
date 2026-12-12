@@ -11,6 +11,7 @@ The patterns below are the test's own statement of a control token and a role ma
 from __future__ import annotations
 
 import re
+import time
 
 import pytest
 from hypothesis import assume, example, given
@@ -97,6 +98,26 @@ def test_neutralized_text_has_no_control_token_and_no_line_that_opens_a_turn(tex
 def test_neutralize_is_idempotent(text: str) -> None:
     once = neutralize(text)
     assert neutralize(once) == once
+
+
+# The longest text a request field carries (``singguard.MAX_TEXT``), almost all of it line breaks: the time to read it
+# grows with its length, not with the square of it.
+LONGEST = 32_768
+RUNS = {
+    "newlines between two words": "x" + "\n" * (LONGEST - 2) + "x",
+    "carriage returns": "\r" * LONGEST,
+    "line separators, then a bracket": "\u2028" * (LONGEST - 1) + "[",
+    "newlines inside an unclosed marker": "\n[user" + "\n" * (LONGEST - 6),
+}
+
+
+@pytest.mark.parametrize("text", RUNS.values(), ids=RUNS.keys())
+def test_neutralize_reads_a_long_run_of_line_breaks_once(text: str) -> None:
+    started = time.perf_counter()
+    plain = neutralize(text)
+    assert time.perf_counter() - started < 1.0
+    assert_plain(plain)
+    assert plain == text  # nothing in these is a marker or a token
 
 
 @given(any_text)

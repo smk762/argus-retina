@@ -86,6 +86,7 @@ CORPUS = [
     encode((6, 6), "GIF", "P"),
     encode((6, 6), "GIF", "P", frames=3),
     encode((8, 5), "WEBP", "RGB"),
+    encode((8, 5), "WEBP", "RGB", orientation=6),  # its EXIF block has no checksum, so damage reaches the reader
     encode((8, 5), "WEBP", "RGBA", frames=2),
     encode((7, 7), "TIFF", "RGB", orientation=3),
     encode((7, 7), "TIFF", "L", frames=2),
@@ -140,7 +141,7 @@ def assert_within(image: Image.Image, max_edge: int, max_pixels: int) -> None:
 
 
 # Damaged files that got past the decoder as something other than a ValueError (#75), as base64: what Pillow raised
-# while counting the frames or reading the pixels.
+# while counting the frames, reading the pixels or turning the image upright.
 DAMAGED = [
     # a PNG with a chunk cut short (SyntaxError)
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAAAElEQVR4nGNgCGVY9R8AA60B/2f7ygkAAAAASUVORK5CYII=",
@@ -158,6 +159,10 @@ DAMAGED = [
     "BAABAAAAAgAAABcBBAABAAAABAAAABwBAwABAAAAAQAAAIgAAAAAVar/AABJSSoACAAAAAkAAAEEAAEAAAACAAAAAQEEAAEAAAACAAAAAgEDAAEA"
     "AAAIAAAAAwEDAAEAAAAAAAAGAQMAAQAAAAEAAAARAQQAAQAAAPoAAAAWAQQAAQAAAAIAAAAXAQQAAQAAAAQAAAAcAQMAAQAAAAEAAAAAAAAAAFWq"
     "/wAA",
+    # a PNG and a WebP whose EXIF block is not EXIF (SyntaxError, from reading the orientation)
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAAEWVYSWZub3QgYSBUSUZGIGhlYWRlcmrSq+IAAAAOSURBVHicY2RnYGJgAAAANQAL"
+    "pFpEuwAAAABJRU5ErkJggg==",
+    "UklGRkoAAABXRUJQVlA4WAoAAAAIAAAAAQAAAQAAVlA4TBEAAAAvAUAAAAfQgx70oP+BiOh/AABFWElGEQAAAG5vdCBhIFRJRkYgaGVhZGVyAA==",
 ]
 
 
