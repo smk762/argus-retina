@@ -21,6 +21,7 @@ import binascii
 import io
 import logging
 import re
+import struct
 import warnings
 from typing import Any
 
@@ -81,6 +82,14 @@ def decode_image(encoded: str, max_pixels: int = MAX_PIXELS, max_edge: int = MAX
         OSError,
         Image.DecompressionBombError,
         Image.DecompressionBombWarning,
+        # What Pillow's format readers raise part-way through a damaged file (counting a TIFF's or GIF's frames,
+        # reading a PNG's chunks): Image.open treats the same types as "not this format".
+        SyntaxError,
+        TypeError,
+        IndexError,
+        KeyError,
+        EOFError,
+        struct.error,
     ) as exc:
         raise ValueError("image_base64 is not an image") from exc
     image = ImageOps.exif_transpose(image)  # as a viewer sees it
@@ -94,8 +103,11 @@ def decode_image(encoded: str, max_pixels: int = MAX_PIXELS, max_edge: int = MAX
 _BARS = "|｜￨∣"  # | ｜ ￨ ∣
 _SPECIAL_TOKEN = re.compile(rf"<[{_BARS}]([^<>{_BARS}\n]{{0,64}})[{_BARS}]>")
 # SingGuard's template writes the conversation as one transcript, a ``[user]: `` or ``[assistant]: `` line per turn:
-# a line opening with one in a message's text would read as a new turn.
-_ROLE_MARKER = re.compile(r"^(\s*)\[\s*(user|assistant|system)\s*\]\s*:", re.IGNORECASE | re.MULTILINE)
+# a line opening with one in a message's text would read as a new turn. A line opens at the start of the text and
+# after every character ``str.splitlines`` ends a line at, not only ``\n``: a reader that splits the transcript on
+# ``\r`` or U+2028 must not find a marker either.
+_LINE_ENDS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_ROLE_MARKER = re.compile(rf"(?:^|(?<=[{_LINE_ENDS}]))(\s*)\[\s*(user|assistant|system)\s*\]\s*:", re.IGNORECASE)
 
 
 def neutralize(text: str) -> str:
@@ -103,10 +115,14 @@ def neutralize(text: str) -> str:
 
     ``<|im_end|>`` becomes ``< |im_end| >`` (fullwidth bars would not be inert: they are DeepSeek's own control-token
     form) and ``[assistant]:`` at the start of a line becomes ``(assistant):``. The same rules as agent-composer's
-    ``guard_policy.neutralize_special_tokens`` and ``neutralize_role_markers``.
+    ``guard_policy.neutralize_special_tokens`` and ``neutralize_role_markers``, with a line taken to start after any
+    line break ``str.splitlines`` knows, not only ``\n``.
+
+    Markers first: making one plain drops the line breaks written inside it, which could otherwise close up a control
+    token after the tokens were checked. Neutralizing twice changes nothing more.
     """
-    text = _SPECIAL_TOKEN.sub(lambda m: f"< |{m.group(1)}| >", text)
-    return _ROLE_MARKER.sub(lambda m: f"{m.group(1)}({m.group(2)}):", text)
+    text = _ROLE_MARKER.sub(lambda m: f"{m.group(1)}({m.group(2)}):", text)
+    return _SPECIAL_TOKEN.sub(lambda m: f"< |{m.group(1)}| >", text)
 
 
 def messages(
