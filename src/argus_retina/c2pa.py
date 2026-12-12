@@ -78,17 +78,29 @@ def _source_types(action: dict[str, Any]) -> list[str]:
     return found
 
 
+def _listed(value: Any) -> list[Any]:
+    """*value* when it is a list, else nothing to read: a manifest's fields are whatever its file put there."""
+    return value if isinstance(value, list) else []
+
+
 def claims(manifest: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Action names, in order, and the digital source types those actions declare."""
+    """Action names, in order, and the digital source types those actions declare.
+
+    A field of another type than the manifest format gives it (``assertions`` or ``actions`` that is not a list, a
+    ``label`` that is not text) is read as absent, never raised on.
+    """
     actions: list[str] = []
     sources: list[str] = []
-    for assertion in manifest.get("assertions") or []:
-        if not isinstance(assertion, dict) or assertion.get("label") not in ACTION_LABELS:
+    for assertion in _listed(manifest.get("assertions")):
+        if not isinstance(assertion, dict):
+            continue
+        label = assertion.get("label")
+        if not isinstance(label, str) or label not in ACTION_LABELS:
             continue
         data = assertion.get("data")
         if not isinstance(data, dict):
             continue
-        for action in data.get("actions") or []:
+        for action in _listed(data.get("actions")):
             if not isinstance(action, dict):
                 continue
             name = action.get("action")
@@ -106,7 +118,7 @@ def failure_codes(results: Any) -> list[str]:
     if not isinstance(active, dict):
         return []
     codes: list[str] = []
-    for item in active.get("failure") or []:
+    for item in _listed(active.get("failure")):
         if isinstance(item, dict) and isinstance(item.get("code"), str) and item["code"]:
             codes.append(item["code"])
     return codes
