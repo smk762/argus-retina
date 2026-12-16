@@ -26,11 +26,23 @@ def test_each_image_has_a_valid_cpu_only_tenant_manifest(image):
 
 
 def instructions(dockerfile: str) -> list[str]:
-    """The Dockerfile's instructions, one per line: comment lines dropped first, as Docker does, then continuations
-    joined, so a commented-out or half-written line never counts."""
+    """The final stage's instructions, one per line.
+
+    Comment lines are dropped first, as Docker does, then continuations are joined, so a commented-out line never
+    counts. Only the last ``FROM`` stage is the runtime image: a ``USER`` or ``CMD`` in an earlier stage is not.
+    """
     text = "\n".join(ln for ln in dockerfile.splitlines() if not ln.lstrip().startswith("#"))
     text = re.sub(r"\\[ \t]*\n", " ", text)
-    return [line.strip() for line in text.splitlines() if line.strip()]
+    stage: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if re.match(r"FROM\b", line, re.IGNORECASE):
+            stage = [line]
+        else:
+            stage.append(line)
+    return stage
 
 
 def has(dockerfile: str, pattern: str) -> bool:
@@ -56,6 +68,20 @@ def test_the_dockerfile_checks_ignore_comments_and_match_whole_instructions():
     assert env_sets("ENV A=1 \\\n    CUDA_VISIBLE_DEVICES= \\\n    B=2", "CUDA_VISIBLE_DEVICES", "")
 
 
+def test_user_cmd_and_env_come_from_the_final_stage_only():
+    text = (
+        "FROM build\n"
+        "USER retina\n"
+        "ENV CUDA_VISIBLE_DEVICES=\n"
+        'CMD ["python", "-m", "uvicorn", "argus_retina.ocr:app"]\n'
+        "FROM runtime\n"
+        "USER root\n"
+    )
+    assert not has(text, r"USER\s+retina")
+    assert not env_sets(text, "CUDA_VISIBLE_DEVICES", "")
+    assert not has(text, r'CMD\s+\[.*"argus_retina\.ocr:app".*\]')
+
+
 @pytest.mark.parametrize("image", IMAGES)
 def test_each_dockerfile_runs_its_module_on_the_cpu(image):
     text = (ROOT / "images" / image / "Dockerfile").read_text()
@@ -65,11 +91,37 @@ def test_each_dockerfile_runs_its_module_on_the_cpu(image):
     assert has(text, r"USER\s+retina")
 
 
+def assignment(text: str, pattern: str) -> str | None:
+    """The first capturing group of a non-comment line that is exactly *pattern*, or None.
+
+    A comment, or a longer token that merely starts with the pin, is not the assignment.
+    """
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = re.fullmatch(pattern, stripped)
+        if match:
+            return match.group(1)
+    return None
+
+
 def test_nudenet_weights_are_pinned_the_same_in_the_dockerfile_and_makefile():
     docker = (ROOT / "images" / "nudenet" / "Dockerfile").read_text()
     make = (ROOT / "Makefile").read_text()
-    assert f"NUDENET_640M_SHA256={NUDENET_640M_SHA256}" in docker
-    assert f"NUDENET_640M_SHA256 := {NUDENET_640M_SHA256}" in make
+    pin = r"([0-9a-f]{64})"
+    assert assignment(docker, rf"ARG NUDENET_640M_SHA256={pin}") == NUDENET_640M_SHA256
+    assert assignment(make, rf"NUDENET_640M_SHA256 := {pin}") == NUDENET_640M_SHA256
+
+
+def test_a_pin_in_a_comment_or_a_longer_token_is_not_that_assignment():
+    digest = NUDENET_640M_SHA256
+    commented = f"# ARG NUDENET_640M_SHA256={digest}\nARG NUDENET_640M_SHA256={'ab' * 32}\n"
+    assert assignment(commented, r"ARG NUDENET_640M_SHA256=([0-9a-f]{64})") == "ab" * 32
+    prefixed = f"ARG NUDENET_640M_SHA256={digest}ff\n"
+    assert assignment(prefixed, r"ARG NUDENET_640M_SHA256=([0-9a-f]{64})") is None
+    # What the old substring check accepted, and this one does not.
+    assert f"NUDENET_640M_SHA256={digest}" in commented and f"NUDENET_640M_SHA256={digest}" in prefixed
 
 
 def test_erax_weights_are_pinned_to_a_hub_commit_and_checksum():
@@ -81,7 +133,7 @@ def test_erax_weights_are_pinned_to_a_hub_commit_and_checksum():
 _WEIGHT_FETCH = re.compile(
     r"curl|wget|weights|\.(pt|pth|safetensors|onnx|bin|ckpt)\b|hf_hub_download|huggingface|/resolve/"
     r"|urlretrieve|urlopen|git\s+(clone|lfs)|^ADD\s.*https?://",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -121,6 +173,13 @@ def fetched_weights(dockerfile: str) -> list[str]:
 )
 def test_the_weights_guard_sees_every_layout_of_a_download(step):
     assert fetched_weights(f"FROM python:3.13-slim\n{step}\nENV WATERMARK_MODEL=/models/watermark.pt\n")
+
+
+def test_an_add_of_a_remote_weight_is_flagged_on_a_later_line():
+    # `^` without MULTILINE matches only the start of the whole text, so this ADD would be missed.
+    text = "FROM python:3.12-slim\nADD https://example.com/model.pt /models/model.pt\n"
+    assert _WEIGHT_FETCH.search(text)
+    assert fetched_weights(text) == ["ADD https://example.com/model.pt /models/model.pt"]
 
 
 def test_the_watermark_image_bakes_in_no_weights():
