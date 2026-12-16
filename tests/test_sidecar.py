@@ -133,6 +133,18 @@ async def test_form_images_refuses_a_thirty_third_file_part():
     assert "32" in str(exc.value.detail)
 
 
+def test_a_body_over_the_cap_is_413_before_it_is_parsed(monkeypatch):
+    # A text field is never a file part, so form_images' caps don't see it: only the body cap does.
+    monkeypatch.setattr(sidecar, "MAX_BODY_BYTES", 4096)
+    calls: list[int] = []
+    c, r = client(fake_loader(calls))
+    r.load()
+    files = [("f1", ("a.png", png(), "image/png"))]
+    assert c.post("/infer", files=files, data={"x": "a" * 8192}).status_code == 413
+    assert calls == []
+    assert c.post("/infer", files=files).status_code == 200
+
+
 def test_opencv_refuses_images_over_the_pixel_budget_before_decoding():
     # OpenCV reads the limit when cv2 is imported, so this runs in a fresh interpreter, importing the sidecar first
     # as every image module does.

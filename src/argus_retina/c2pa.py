@@ -26,6 +26,7 @@ from argus_retina.sidecar import (
     create_app,
     decode_bgr,
     form_images,
+    upload_form,
 )
 
 SCHEMA = "argus-retina.c2pa/v1"
@@ -198,7 +199,7 @@ app = create_app(resident, infer=False)
 async def c2pa_route(request: Request) -> dict[str, Any]:
     if not resident.accepting:
         raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
-    async with request.form() as form:
+    async with upload_form(request) as form:
         images = await form_images(form)
     if not images:
         raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")

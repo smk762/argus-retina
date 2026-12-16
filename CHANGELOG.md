@@ -42,7 +42,7 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Fixed
 
-- **An upload can no longer fill memory before it is decoded.** `form_images` reads each multipart part in chunks and answers 413 past 32 file parts, 32 MiB for one part, or 128 MiB for the batch. The pixel budget (`ARGUS_RETINA_MAX_PIXELS`) is unchanged.
+- **An upload can no longer fill memory before it is decoded.** `form_images` reads each multipart part in chunks and answers 413 past 32 file parts, 32 MiB for one part, or 128 MiB for the batch. The request body itself is capped at 129 MiB as it arrives, so text fields and spooled files are bounded too. The pixel budget (`ARGUS_RETINA_MAX_PIXELS`) is unchanged.
 - **SingGuard hashes its weight files on every load.** The verified marker records which pin was checked; a file changed after that is fetched again instead of loaded.
 - **Faces stays on loopback when the other detectors are published.** `RETINA_BIND` no longer sets the faces address. `FACES_BIND` does, and it defaults to `127.0.0.1`. Set it to the broker's address when argus-iris has to reach `POST /faces`.
 - **0.4.0 broke SingGuard and faces on a rootless Docker or Docker Desktop host without `/etc/argus`.** The release note said such a host still starts, but the containers fail to create there (#59). Rootful Docker creates the directory, empty and root-owned, and the containers start with no suite settings. On the other hosts, make the directory, or point the new `ARGUS_SUITE_DIR` at any directory that exists: compose mounts it in place of `/etc/argus`.
