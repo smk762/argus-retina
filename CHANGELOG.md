@@ -15,6 +15,9 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Changed
 
+- **`ARGUS_ADMIN_INSECURE` opens `/admin/*` on loopback only**, through argus-cortex's `admin_bearer` (ADR-0008). It must be exactly `1` (`true` and `yes` no longer count), with `UVICORN_HOST` and `ARGUS_PUBLISHED_BIND` both loopback. **Upgrading:** the images listen on `0.0.0.0`, so a container that relied on the switch now answers `503`; set `ARGUS_ADMIN_TOKEN`.
+- **CI and release:** the image build job's token is read-only and isn't left in the checkout, and re-running a release now sets its prerelease flag from the tag.
+
 - **Python 3.13 in every image; 3.12 is the floor** (`requires-python = ">=3.12"`, was `>=3.11`). The eight images build `FROM python:3.13-slim` (was 3.12), CI tests 3.12 and 3.13 (was 3.11 and 3.12), and ruff targets `py312`. Every image's pinned requirements resolve to binary wheels on 3.13, unchanged; insightface is still built from source in the faces image.
 - **argus-cortex 0.22.0**: the GPU images pin `argus-cortex[remote,gpu,yaml]==0.22.0` and the `server` and `dev` extras `>=0.22.0,<0.23` (were 0.20). Retina's admin routes keep their own check (ADR-0008), so cortex 0.22 dropping `ARGUS_ADMIN_OPEN` changes nothing here: retina reads only `ARGUS_ADMIN_INSECURE`. Cortex 0.21 refuses a world-writable GPU lock directory unless `ARGUS_GPU_ALLOW_OPEN_LOCK_DIR=1`; the `/run/argus-gpu` move below already satisfies it.
 - **argus-ci v1.3.0** (was v1.0.0): `python-ci.yml` only gained optional inputs, all off by default.

@@ -21,12 +21,16 @@ jobs:
   images:
     # Every image still builds (weights fetched and checked, server installed); nothing is pushed.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read  # checkout, and `make weights` downloading a public release asset
     strategy:
       fail-fast: false
       matrix:
         image: [nudenet, erax, watermark, ocr, synthetic, c2pa, singguard, faces]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false  # nothing here pushes, and the build runs the pull request's own files
       - name: Fetch weights
         if: matrix.image == 'nudenet'  # the only image that bakes in a release asset
         env:

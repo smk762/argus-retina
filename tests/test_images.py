@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -508,3 +510,29 @@ def test_the_admin_switch_check_reads_env_files_and_both_environment_forms(tmp_p
     assert sources(env_file=["clean.env", "dev.env"]) == ["env_file: dev.env"]
     assert sources(env_file=[{"path": "dev.env", "required": False}])
     assert sources(env_file=".env")  # not in the tree: its contents can't be vouched for
+
+
+def _workflow(name: str) -> dict:
+    return yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text())
+
+
+def test_the_image_build_job_gets_a_read_only_token_it_does_not_keep():
+    job = _workflow("ci.yml")["jobs"]["images"]
+    assert job["permissions"] == {"contents": "read"}
+    checkouts = [s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+    assert checkouts and all(s["with"]["persist-credentials"] is False for s in checkouts)
+
+
+@pytest.mark.parametrize("exists", [True, False])
+@pytest.mark.parametrize(("tag", "prerelease"), [("v1.0.0", "false"), ("v1.0.0-rc.1", "true")])
+def test_a_release_is_marked_prerelease_by_its_tag_whether_created_or_edited(tmp_path, exists, tag, prerelease):
+    """The release step's own script, run with a ``gh`` that records what it was asked to do."""
+    (step,) = [s for s in _workflow("release.yml")["jobs"]["github-release"]["steps"] if "run" in s]
+    gh = tmp_path / "gh"
+    gh.write_text(f'#!/bin/sh\n[ "$2" = view ] && exit {0 if exists else 1}\necho "$@" >> calls\n')
+    gh.chmod(0o755)
+    env = {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "GITHUB_REF_NAME": tag}
+    subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+    (call,) = (tmp_path / "calls").read_text().splitlines()
+    assert call.startswith(f"release {'edit' if exists else 'create'} {tag} ")
+    assert f"--prerelease={prerelease}" in call.split()
