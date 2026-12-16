@@ -95,6 +95,10 @@ def decode_image(encoded: str, max_pixels: int = MAX_PIXELS, max_edge: int = MAX
         struct.error,
     ) as exc:
         raise ValueError("image_base64 is not an image") from exc
+    if image.mode.startswith("I;16"):
+        # A 16-bit grayscale PNG or TIFF. Pillow can't shrink one by 2x or more ("image has wrong mode"), and its own
+        # 8-bit conversion clips rather than scales, so the model would see it nearly white: scale 0-65535 to 0-255.
+        image = image.convert("I").point(lambda v: v / 257 + 0.5).convert("L")  # + 0.5: round, not truncate
     image.thumbnail((max_edge, max_edge))
     return image
 

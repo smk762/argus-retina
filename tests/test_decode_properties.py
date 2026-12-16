@@ -58,7 +58,7 @@ FORMATS = {
     "BMP": ["L", "RGB", "P"],
     "GIF": ["L", "P"],
     "WEBP": ["RGB", "RGBA"],
-    "TIFF": ["L", "RGB", "RGBA", "1"],
+    "TIFF": ["L", "RGB", "RGBA", "1", "I;16"],
 }
 sizes = st.tuples(st.integers(1, 40), st.integers(1, 40))
 
@@ -203,6 +203,8 @@ def test_decode_image_answers_a_bounded_image_or_a_value_error(encoded, max_edge
 
 
 @given(image=encoded_images(), max_edge=edges, max_pixels=pixel_limits, as_url=st.booleans(), wrap=st.integers(0, 76))
+# A 16-bit grayscale PNG shrunk 2x or more: Pillow refused to resize the I;16 mode ("image has wrong mode").
+@example(image=(encode((1, 4), "PNG", "I;16"), (1, 4), None), max_edge=1, max_pixels=4, as_url=False, wrap=0)
 def test_a_valid_image_decodes_upright_within_the_edge_and_pixel_limits(
     image, max_edge, max_pixels, as_url, wrap
 ) -> None:
@@ -242,6 +244,23 @@ def test_an_image_with_more_than_one_frame_is_refused(fmt, size, frames, max_edg
             return
     with pytest.raises(ValueError):
         decode_image(b64(data), max_edge=max_edge)
+
+
+@given(
+    fmt=st.sampled_from(["PNG", "TIFF"]),
+    pixels=st.lists(st.integers(0, 65535), min_size=1, max_size=64),
+    max_edge=edges,
+)
+@example(fmt="PNG", pixels=[0, 257, 40000, 65535], max_edge=2048)
+def test_a_16_bit_grayscale_image_is_scaled_to_8_bits_not_clipped(fmt, pixels, max_edge) -> None:
+    out = io.BytesIO()
+    Image.fromarray(np.array([pixels], np.uint16)).save(out, fmt)
+    image = decode_image(b64(out.getvalue()), max_edge=max_edge)
+    assert image.mode == "L"
+    if len(pixels) <= max_edge:  # not resampled: each value is the 16-bit one scaled to 0-255
+        assert [image.getpixel((x, 0)) for x in range(len(pixels))] == [round(v / 257) for v in pixels]
+    else:
+        assert max(image.size) == max_edge
 
 
 # ── sidecar.decode_bgr ──────────────────────────────────────────────────────
