@@ -213,6 +213,15 @@ def test_weights_are_fetched_once_at_the_pinned_revision_and_checked(pinned, tmp
     assert singguard.weights(tmp_path) == root and len(downloads) == 1  # verified: no second fetch
 
 
+def test_a_file_changed_after_the_marker_is_fetched_again(pinned, tmp_path):
+    served, downloads = pinned
+    root = singguard.weights(tmp_path)
+    (root / "model.safetensors").write_bytes(b"tampered")
+    served["model.safetensors"] = b"weights"
+    assert singguard.weights(tmp_path) == root and len(downloads) == 2
+    assert (root / "model.safetensors").read_bytes() == b"weights"
+
+
 def test_weights_that_dont_match_are_removed_and_refused(pinned, tmp_path):
     served, _ = pinned
     served["model.safetensors"] = b"a login page"

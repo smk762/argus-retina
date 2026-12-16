@@ -17,11 +17,12 @@ import pytest
 from argus_cortex.gpu_wire import ResidentActionReply, ResidentBusyReply, ResidentHealth
 from argus_cortex.moderation.nudenet import NudeNetInfo
 from argus_cortex.service import ServiceHealth
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import argus_retina
 from argus_retina import sidecar
-from argus_retina.sidecar import NotReady, Resident, UnreadableImage, create_app, decode_bgr
+from argus_retina.sidecar import NotReady, Resident, UnreadableImage, create_app, decode_bgr, form_images
 
 
 def png(gray: bool = False) -> bytes:
@@ -80,6 +81,68 @@ def test_an_empty_part_is_a_422():
     c, r = client(fake_loader([]))
     r.load()
     assert c.post("/infer", files=[("f1", ("a.png", b"", "image/png"))]).status_code == 422
+
+
+class _Part:
+    """Yields *size* bytes in whatever chunks ``read`` is given, and records an unbounded read."""
+
+    def __init__(self, size: int):
+        self.size = size
+        self.given = 0
+        self.unbounded = False
+
+    async def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            self.unbounded = True
+            self.given = self.size
+            return b"x" * self.size
+        if self.given >= self.size:
+            return b""
+        take = min(n, self.size - self.given)
+        self.given += take
+        return b"x" * take
+
+
+class _Form:
+    def __init__(self, parts: list[_Part]):
+        self._parts = parts
+
+    def multi_items(self):
+        return [(f"f{i}", part) for i, part in enumerate(self._parts, start=1)]
+
+
+async def test_form_images_returns_a_small_part():
+    assert await form_images(_Form([_Part(4)])) == [b"xxxx"]
+
+
+async def test_form_images_stops_reading_a_part_past_thirty_two_mebibytes():
+    # Today's form_images calls read() with no size, so this part is buffered whole and accepted.
+    part = _Part(40 * 1024 * 1024)
+    with pytest.raises(HTTPException) as exc:
+        await form_images(_Form([part]))
+    assert exc.value.status_code == 413
+    assert part.unbounded is False
+    assert part.given < 40 * 1024 * 1024
+
+
+async def test_form_images_refuses_a_thirty_third_file_part():
+    parts = [_Part(1) for _ in range(33)]
+    with pytest.raises(HTTPException) as exc:
+        await form_images(_Form(parts))
+    assert exc.value.status_code == 413
+    assert "32" in str(exc.value.detail)
+
+
+def test_a_body_over_the_cap_is_413_before_it_is_parsed(monkeypatch):
+    # A text field is never a file part, so form_images' caps don't see it: only the body cap does.
+    monkeypatch.setattr(sidecar, "MAX_BODY_BYTES", 4096)
+    calls: list[int] = []
+    c, r = client(fake_loader(calls))
+    r.load()
+    files = [("f1", ("a.png", png(), "image/png"))]
+    assert c.post("/infer", files=files, data={"x": "a" * 8192}).status_code == 413
+    assert calls == []
+    assert c.post("/infer", files=files).status_code == 200
 
 
 def test_opencv_refuses_images_over_the_pixel_budget_before_decoding():

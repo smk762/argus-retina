@@ -490,6 +490,18 @@ def _admin_switch_sources(svc: dict, root: Path = ROOT) -> list[str]:
     return found
 
 
+def test_faces_stays_on_loopback_when_the_other_detectors_are_published():
+    """POST /faces returns embeddings. RETINA_BIND must not publish it; FACES_BIND defaults to loopback."""
+    services = _compose()
+    faces_ports = services["faces"]["ports"]
+    assert faces_ports == ["${FACES_BIND:-127.0.0.1}:${FACES_PORT:-8135}:8080"]
+    for name, svc in services.items():
+        if name == "faces":
+            continue
+        assert any(port.startswith("${RETINA_BIND:-127.0.0.1}:") for port in svc["ports"]), name
+        assert not any("FACES_BIND" in port for port in svc["ports"]), name
+
+
 def test_compose_never_passes_the_insecure_admin_switch_through():
     """ARGUS_ADMIN_INSECURE opens /admin/* with no token: a stray value in .env must not reach a container."""
     for name, svc in _compose().items():

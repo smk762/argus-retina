@@ -179,7 +179,9 @@ services:
       - ${ARGUS_GPU_LOCK_DIR:-/run/argus-gpu}:/run/argus-gpu
     gpus: all
     ports:
-      - "${RETINA_BIND:-127.0.0.1}:${FACES_PORT:-8135}:8080"
+      # Faces returns embeddings. It stays on loopback unless FACES_BIND says otherwise, even when
+      # RETINA_BIND publishes the other detectors (README, "Network exposure").
+      - "${FACES_BIND:-127.0.0.1}:${FACES_PORT:-8135}:8080"
 
   synthetic:
     # Community Forensics weights are MIT and small, so they are baked in (pinned by Hub commit and sha256).

@@ -2,7 +2,9 @@
 
 ``POST /infer`` takes multipart image fields (``f1``, ``f2``, ...) and answers NudeNet's shape,
 ``{"prediction": [[{"class", "score", "box": [x, y, w, h]}, ...], ...], "success": true}``, one list per image
-in field order. ``argus_cortex.moderation`` parses it.
+in field order. ``argus_cortex.moderation`` parses it. Every multipart route answers 413 to more than
+``MAX_IMAGE_PARTS`` file parts, a part over ``MAX_PART_BYTES``, images over ``MAX_UPLOAD_BYTES`` together, or a
+request body over ``MAX_BODY_BYTES``.
 
 ``GET /health`` answers argus-cortex's ``ResidentHealth`` (``model_state``, ``busy``, ``idle_s``), plus what the
 image runs (``model`` and whatever else it names, e.g. ``resolution``, which ``NudeNetClient.info()`` reads), and
@@ -63,6 +65,7 @@ __all__ = [
     "create_app",
     "decode_bgr",
     "form_images",
+    "upload_form",
 ]
 
 Detect = Callable[[list[bytes]], list[list[dict[str, Any]]]]
@@ -88,6 +91,16 @@ MAX_PIXELS = int(os.environ.get(MAX_PIXELS_ENV, "") or 2**27)
 if not 0 < MAX_PIXELS < 2**64:  # OpenCV parses it as a size_t and aborts the process at import on anything else
     raise ValueError(f"{MAX_PIXELS_ENV} must be a positive pixel count, not {MAX_PIXELS}")
 os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(MAX_PIXELS)
+
+# The upload itself, before decode: one part, and the batch, so a client cannot fill memory with file bodies.
+# A 32 MiB part still holds a large JPEG under the pixel budget; 32 parts share 128 MiB rather than multiplying it.
+MAX_IMAGE_PARTS = 32
+MAX_PART_BYTES = 32 * 1024 * 1024
+MAX_UPLOAD_BYTES = 128 * 1024 * 1024
+# The whole request body, counted as it arrives, so upload_form's parser never holds or spools more. The extra
+# MiB is room for the multipart boundaries and part headers around a full batch.
+MAX_BODY_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
+_READ_CHUNK = 1024 * 1024
 
 
 class UnreadableImage(ValueError):
@@ -241,12 +254,60 @@ class NotReady(RuntimeError):
     """The model is loading or failed to load (503)."""
 
 
+def upload_form(request: Request) -> Any:
+    """``request.form()`` with the body capped at ``MAX_BODY_BYTES``: 413 before the rest is read.
+
+    Starlette parses the whole body before ``form_images`` sees a part, keeping text fields in memory and spooling
+    large files to disk with no total limit, so the part caps alone don't bound an upload.
+    """
+    received = 0
+
+    async def receive() -> Any:
+        nonlocal received
+        message = await request.receive()
+        received += len(message.get("body", b""))
+        if received > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail=f"request body over {MAX_BODY_BYTES} bytes")
+        return message
+
+    return Request(request.scope, receive).form()
+
+
+async def _read_part(item: Any, limit: int) -> bytes:
+    """The part's bytes, read in chunks, refusing past *limit* without buffering the rest."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await item.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=f"image part over {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def form_images(form: Any) -> list[bytes]:
-    """Every multipart file part in the order it was sent (callers name them ``f1``, ``f2``, ...; the name isn't read)."""
+    """Every multipart file part in the order it was sent (callers name them ``f1``, ``f2``, ...; the name isn't read).
+
+    At most ``MAX_IMAGE_PARTS`` file parts, each at most ``MAX_PART_BYTES``, and ``MAX_UPLOAD_BYTES`` together.
+    A larger upload is 413. Parts are read in chunks, so an over-size body is not held first.
+    """
     blobs: list[bytes] = []
+    total = 0
+    seen = 0
     for _key, item in form.multi_items():
-        if hasattr(item, "read"):
-            blobs.append(await item.read())
+        if not hasattr(item, "read"):
+            continue
+        seen += 1
+        if seen > MAX_IMAGE_PARTS:
+            raise HTTPException(status_code=413, detail=f"more than {MAX_IMAGE_PARTS} image parts")
+        blob = await _read_part(item, MAX_PART_BYTES)
+        total += len(blob)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"upload over {MAX_UPLOAD_BYTES} bytes")
+        blobs.append(blob)
     return blobs
 
 
@@ -597,7 +658,7 @@ def create_app(
             if not resident.accepting:
                 raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
             priority = request_priority(request)
-            async with request.form() as form:  # closes the spooled upload files
+            async with upload_form(request) as form:  # closes the spooled upload files
                 images = await form_images(form)
             if not images:
                 raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")
