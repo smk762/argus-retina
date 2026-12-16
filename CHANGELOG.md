@@ -11,6 +11,9 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Changed
 
+- **Python 3.13 in every image; 3.12 is the floor** (`requires-python = ">=3.12"`, was `>=3.11`). The eight images build `FROM python:3.13-slim` (was 3.12), CI tests 3.12 and 3.13 (was 3.11 and 3.12), and ruff targets `py312`. Every image's pinned requirements resolve to binary wheels on 3.13, unchanged; insightface is still built from source in the faces image.
+- **argus-cortex 0.22.0**: the GPU images pin `argus-cortex[remote,gpu,yaml]==0.22.0` and the `server` and `dev` extras `>=0.22.0,<0.23` (were 0.20). Retina's admin routes keep their own check (ADR-0008), so cortex 0.22 dropping `ARGUS_ADMIN_OPEN` changes nothing here: retina reads only `ARGUS_ADMIN_INSECURE`. Cortex 0.21 refuses a world-writable GPU lock directory unless `ARGUS_GPU_ALLOW_OPEN_LOCK_DIR=1`; the `/run/argus-gpu` move below already satisfies it.
+- **argus-ci v1.3.0** (was v1.0.0): `python-ci.yml` only gained optional inputs, all off by default.
 - **argus-cortex 0.20.0** (#66): the GPU images pin `argus-cortex[remote,gpu,yaml]==0.20.0` and the `server` and `dev` extras `>=0.20.0,<0.21` (were 0.18). With it the host GPU lease lock file is made `0660` in the `root:argus` `2770` directory above, rather than `0666`, and a lock directory every user can write to logs a warning.
   **Upgrading:** cortex 0.19 and 0.20 refuse a suite file other users can read: `/etc/argus/suite.env` must be `root:argus` mode `640` (a root-owned `0444` file, or a `640` one in another group, is no longer read). A GPU broker on plain `http://` needs its `host:port` in `ARGUS_PLAIN_HTTP_KEY_HOSTS` (suite file) before SingGuard or faces send it the broker token; otherwise use https.
 - **Keep `HF_TOKEN` out of the suite file** (#68; argus-cortex ADR-0013). Every container that mounts `/etc/argus` can read it, `faces` included, and only SingGuard's weight fetch uses it. The README now gives it to `singguard` alone through a compose override, and the `compose.yaml` comment no longer lists it among the suite settings.
@@ -19,7 +22,8 @@ section here becomes its GitHub Release notes, and the release fails before push
   ADR-0014). The `singguard` and `faces` compose mounts default to it instead of `/tmp/argus-gpu`, the README's setup
   steps make it with a tmpfiles.d line instead of `install -d -m 1777`, and the startup warning about an unwritable
   lock names the `root:argus` `2770` layout instead of `1777`. A world-writable directory let any local account hold
-  the lock and stall every GPU job on the host; cortex still accepts one, with a warning.
+  the lock and stall every GPU job on the host; from cortex 0.21 a GPU lease refuses one unless
+  `ARGUS_GPU_ALLOW_OPEN_LOCK_DIR=1` is set for the cutover.
   **Upgrading:** create the directory with the tmpfiles.d line `d /run/argus-gpu 2770 root argus -` in
   `/etc/tmpfiles.d/argus-gpu.conf` (replacing any `d /tmp/argus-gpu 1777` line), then
   `sudo systemd-tmpfiles --create /etc/tmpfiles.d/argus-gpu.conf`. If `.env` sets `ARGUS_GPU_LOCK_DIR=/tmp/argus-gpu`,

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # argus-retina synthetic (Community Forensics ViT-S/16 at 384, CPU). Build from the repo root:
 #   docker build -f images/synthetic/Dockerfile -t argus-retina-synthetic .
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libglib2.0-0 libgomp1 curl \

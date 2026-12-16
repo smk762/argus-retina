@@ -77,7 +77,7 @@ echo 'd /run/argus-gpu 2770 root argus -' | sudo tee /etc/tmpfiles.d/argus-gpu.c
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/argus-gpu.conf
 ```
 
-Create the group first if the host lacks it (`sudo groupadd --gid 8120 argus`). **Moving from `/tmp/argus-gpu`:** make `/run/argus-gpu` as above, and set `ARGUS_GPU_LOCK_DIR=/run/argus-gpu` in `.env` if it named `/tmp/argus-gpu`. Every GPU service on the host (curator, lens, forge, and SingGuard and faces here) must name the same directory, so switch them together, restart them, then remove `/tmp/argus-gpu` and its old `d /tmp/argus-gpu 1777` tmpfiles.d line. A world-writable directory still works, but cortex logs a warning: any local account could hold the lock and stall every GPU job on the host.
+Create the group first if the host lacks it (`sudo groupadd --gid 8120 argus`). **Moving from `/tmp/argus-gpu`:** make `/run/argus-gpu` as above, and set `ARGUS_GPU_LOCK_DIR=/run/argus-gpu` in `.env` if it named `/tmp/argus-gpu`. Every GPU service on the host (curator, lens, forge, and SingGuard and faces here) must name the same directory, so switch them together, restart them, then remove `/tmp/argus-gpu` and its old `d /tmp/argus-gpu 1777` tmpfiles.d line. A world-writable directory is refused (cortex 0.21 on): any local account could hold the lock and stall every GPU job on the host. `ARGUS_GPU_ALLOW_OPEN_LOCK_DIR=1` keeps it working, with a warning, while you switch.
 
 A refused lease is a `503` for that check, and the next check tries again.
 
