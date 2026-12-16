@@ -209,6 +209,7 @@ def test_weights_are_fetched_once_at_the_pinned_revision_and_checked(pinned, tmp
     root = singguard.weights(tmp_path)
     assert root == tmp_path / singguard.REVISION
     assert downloads == [(singguard.MODEL_ID, singguard.REVISION, ["config.json", "model.safetensors"])]
+    assert (root / singguard.VERIFIED).read_text() == singguard._manifest() and singguard.verify(root) == []
     assert singguard.weights(tmp_path) == root and len(downloads) == 1  # verified: no second fetch
 
 
@@ -318,6 +319,25 @@ def test_an_unwritable_lock_dir_is_named_at_startup(tmp_path, env, warned):
         assert (warning is not None) is warned
         if warned:
             assert str(locked / "argus-gpu.lock") in warning and "2770" in warning
+    finally:
+        locked.chmod(0o755)
+
+
+def test_a_missing_lock_dir_is_fine_when_the_lease_can_make_it(tmp_path):
+    env = {"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(tmp_path / "no" / "dir" / "argus-gpu.lock")}
+    assert singguard.lock_warning(env) is None
+
+
+def test_a_missing_lock_dir_that_cant_be_made_is_reported_as_missing(tmp_path):
+    locked = tmp_path / "root-owned"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        if os.access(locked, os.W_OK):
+            pytest.skip("running as root: every directory is writable")
+        path = locked / "gone" / "argus-gpu.lock"
+        warning = singguard.lock_warning({"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(path)})
+        assert warning is not None and "is missing" in warning and "isn't writable" not in warning
     finally:
         locked.chmod(0o755)
 

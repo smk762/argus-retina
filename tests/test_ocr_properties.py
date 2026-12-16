@@ -100,7 +100,7 @@ def test_lines_on_one_baseline_are_read_left_to_right(lines) -> None:
 
 
 @given(line_lists)
-def test_reading_order_of_lines_already_in_order_changes_nothing(lines) -> None:
+def test_reading_order_is_idempotent(lines) -> None:
     once = reading_order(lines)
     assert list(map(id, reading_order(once))) == list(map(id, once))
 
