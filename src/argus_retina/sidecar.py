@@ -89,6 +89,13 @@ if not 0 < MAX_PIXELS < 2**64:  # OpenCV parses it as a size_t and aborts the pr
     raise ValueError(f"{MAX_PIXELS_ENV} must be a positive pixel count, not {MAX_PIXELS}")
 os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(MAX_PIXELS)
 
+# The upload itself, before decode: one part, and the batch, so a client cannot fill memory with file bodies.
+# A 32 MiB part still holds a large JPEG under the pixel budget; 32 parts share 128 MiB rather than multiplying it.
+MAX_IMAGE_PARTS = 32
+MAX_PART_BYTES = 32 * 1024 * 1024
+MAX_UPLOAD_BYTES = 128 * 1024 * 1024
+_READ_CHUNK = 1024 * 1024
+
 
 class UnreadableImage(ValueError):
     """A part that doesn't decode as an image: the caller's fault (422), unlike a ValueError inside a model."""
@@ -241,12 +248,41 @@ class NotReady(RuntimeError):
     """The model is loading or failed to load (503)."""
 
 
+async def _read_part(item: Any, limit: int) -> bytes:
+    """The part's bytes, read in chunks, refusing past *limit* without buffering the rest."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await item.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=f"image part over {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def form_images(form: Any) -> list[bytes]:
-    """Multipart file parts in the order they were sent (``f1``, ``f2``, ...)."""
+    """Multipart file parts in the order they were sent (``f1``, ``f2``, ...).
+
+    At most ``MAX_IMAGE_PARTS`` file parts, each at most ``MAX_PART_BYTES``, and ``MAX_UPLOAD_BYTES`` together.
+    A larger upload is 413. Parts are read in chunks, so an over-size body is not held first.
+    """
     blobs: list[bytes] = []
+    total = 0
+    seen = 0
     for _key, item in form.multi_items():
-        if hasattr(item, "read"):
-            blobs.append(await item.read())
+        if not hasattr(item, "read"):
+            continue
+        seen += 1
+        if seen > MAX_IMAGE_PARTS:
+            raise HTTPException(status_code=413, detail=f"more than {MAX_IMAGE_PARTS} image parts")
+        blob = await _read_part(item, MAX_PART_BYTES)
+        total += len(blob)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"upload over {MAX_UPLOAD_BYTES} bytes")
+        blobs.append(blob)
     return blobs
 
 

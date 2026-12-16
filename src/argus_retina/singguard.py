@@ -123,16 +123,20 @@ def verify(root: Path) -> list[str]:
 
 
 def weights(base: Path = DIR) -> Path:
-    """The pinned SingGuard files, checked: from *base* when they're there, else fetched into it first.
+    """The pinned SingGuard files, checked: from *base* when they match, else fetched into it first.
 
-    Raises RuntimeError when a file still doesn't match after fetching (the bad files are removed, so the next load
-    fetches them again).
+    The marker records which pin was checked. The bytes are hashed on every call, so a file changed after that
+    check is fetched again rather than loaded. Raises RuntimeError when a file still doesn't match after fetching
+    (the bad files are removed, so the next load fetches them again).
     """
     root = base / REVISION
     marker = root / VERIFIED
-    if marker.is_file() and marker.read_text() == _manifest():
+    manifest = _manifest()
+    # A matching marker is not the check: anything that can write the volume can change a file and leave the marker.
+    bad = verify(root)
+    if marker.is_file() and marker.read_text() == manifest and not bad:
         return root
-    if verify(root):
+    if bad:
         from huggingface_hub import snapshot_download  # noqa: PLC0415 - in the singguard image
 
         resident.log.info("fetching %s@%s into %s", MODEL_ID, REVISION, root)
@@ -143,8 +147,9 @@ def weights(base: Path = DIR) -> Path:
         if bad:
             for name in bad:
                 (root / name).unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
             raise RuntimeError(f"{MODEL_ID}@{REVISION[:7]}: sha256 mismatch for {', '.join(bad)}")
-    marker.write_text(_manifest())
+    marker.write_text(manifest)
     return root
 
 
