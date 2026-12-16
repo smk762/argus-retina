@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # argus-retina SingGuard-4b (GPU: transformers, 4-bit bitsandbytes by default). Build from the repo root:
 #   docker build -f images/singguard/Dockerfile -t argus-retina-singguard .
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # gcc and libc6-dev: bitsandbytes imports its Triton kernels, and Triton compiles its CUDA driver stub on first use.
 RUN apt-get update \

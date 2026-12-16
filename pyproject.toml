@@ -8,15 +8,15 @@ dynamic = ["version"]
 description = "Shared detector servers for the Argus suite: NudeNet, EraX, watermark, OCR, guards, faces, synthetic scores and C2PA manifests behind one HTTP contract"
 readme = "README.md"
 license = "AGPL-3.0-only"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 authors = [{ name = "smk762" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: GNU Affero General Public License v3",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Typing :: Typed",
 ]
 
@@ -30,7 +30,7 @@ server = [
     "numpy>=1.26",
     # /health is argus_cortex.service.install_health (MIT, pydantic only), so every image installs cortex. The GPU
     # images pin it exactly, with the extras their leases need (images/<model>/requirements.txt).
-    "argus-cortex>=0.20.0,<0.21",
+    "argus-cortex>=0.22.0,<0.23",
 ]
 dev = [
     "argus-retina[server]",
@@ -43,7 +43,7 @@ dev = [
     "ruff==0.15.16",
     # Tests check /health against cortex's ServiceHealth and ResidentHealth, and the manifests against
     # TenantManifest; GPU images' admin routes use argus_cortex.auth (0.8).
-    "argus-cortex[yaml]>=0.20.0,<0.21",
+    "argus-cortex[yaml]>=0.22.0,<0.23",
     # SingGuard's request images (argus_retina.guard). The synthetic preprocess uses it too.
     "pillow>=10",
     # The C2PA reader's own test against an unsigned file. The image pins the same version.
@@ -72,7 +72,7 @@ testpaths = ["tests"]
 filterwarnings = ["ignore::DeprecationWarning"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 120
 extend-exclude = ["src/argus_retina/_version.py"]
 

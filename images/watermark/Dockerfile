@@ -5,7 +5,7 @@
 # No weights are baked in. Mount them at /models/watermark.pt. The suite runs fancyfeast's YOLO11x, which has no
 # stated licence and so may not be redistributed in a public image (`make watermark-weights` fetches it, pinned).
 # Without the file the server stays up, /health reports `error`, and the HEALTHCHECK fails.
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 \
