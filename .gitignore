@@ -6,6 +6,8 @@ build/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+# Hypothesis's example database (local runs only; CI keeps none)
+.hypothesis/
 # hatch-vcs writes this at build time (version derived from git tags)
 src/argus_retina/_version.py
 # Model weights fetched for image builds (`make weights`); never committed
