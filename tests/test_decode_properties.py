@@ -43,9 +43,9 @@ def encode(
         exif[0x0112] = orientation
         save["exif"] = exif
     if frames > 1:
-        save.update(save_all=True, append_images=[image.copy() for _ in range(frames - 1)])
-        if fmt == "GIF":  # identical frames would be merged into one
-            save["append_images"] = [Image.new(mode, size, i + 1) for i in range(frames - 1)]
+        # Each frame its own grey: an encoder merges frames that look alike into one.
+        rest = [Image.new("L", size, 80 * (i % 3 + 1)).convert(mode) for i in range(frames - 1)]
+        save.update(save_all=True, append_images=rest)
     out = io.BytesIO()
     image.save(out, fmt, **save)
     return out.getvalue()
@@ -238,8 +238,7 @@ def test_an_image_with_more_than_one_frame_is_refused(fmt, size, frames, max_edg
     mode = "P" if fmt == "GIF" else "RGB"
     data = encode(size, fmt, mode, frames=frames)
     with Image.open(io.BytesIO(data)) as stored:
-        if getattr(stored, "n_frames", 1) < 2:  # the encoder folded the frames into one
-            return
+        assert stored.n_frames > 1, "the encoder folded the frames into one: nothing here to refuse"
     with pytest.raises(ValueError):
         decode_image(b64(data), max_edge=max_edge)
 

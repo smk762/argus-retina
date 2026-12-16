@@ -22,16 +22,26 @@ NUDENET_640M_SHA256 = "04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e
 def test_each_image_has_a_valid_cpu_only_tenant_manifest(image):
     m = load_tenant_manifest(ROOT / "images" / image / "gpu-tenant.yaml")
     assert m.tenant == f"argus-retina-{image}" and m.repo == "smk762/argus-retina"
-    assert m.residents == () and all(k.vram_mb == 0 for k in m.kinds)  # CPU images hold no VRAM
+    assert holds_no_vram(m)  # CPU images hold no VRAM
+
+
+def holds_no_vram(manifest) -> bool:
+    """Whether a manifest declares work, and none of it holds VRAM. One with no kinds declares nothing to check."""
+    return bool(manifest.kinds) and manifest.residents == () and all(k.vram_mb == 0 for k in manifest.kinds)
+
+
+def test_a_manifest_with_no_kinds_is_not_a_cpu_only_one():
+    assert not holds_no_vram(SimpleNamespace(residents=(), kinds=()))
+    assert holds_no_vram(SimpleNamespace(residents=(), kinds=(SimpleNamespace(vram_mb=0),)))
 
 
 def instructions(dockerfile: str) -> list[str]:
     """The final stage's instructions, one per line.
 
-    Comment lines are dropped first, as Docker does, then continuations are joined, so a commented-out line never
-    counts. Only the last ``FROM`` stage is the runtime image: a ``USER`` or ``CMD`` in an earlier stage is not.
+    Comment and empty lines are dropped first, as Docker does (inside a continuation too), then continuations are
+    joined, so a commented-out line never counts. Only the last ``FROM`` stage is the runtime image: a ``USER`` or ``CMD`` in an earlier stage is not.
     """
-    text = "\n".join(ln for ln in dockerfile.splitlines() if not ln.lstrip().startswith("#"))
+    text = "\n".join(ln for ln in dockerfile.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
     text = re.sub(r"\\[ \t]*\n", " ", text)
     stage: list[str] = []
     for line in text.splitlines():
@@ -50,6 +60,23 @@ def has(dockerfile: str, pattern: str) -> bool:
     return any(re.fullmatch(pattern, line, re.IGNORECASE) for line in instructions(dockerfile))
 
 
+def last_is(dockerfile: str, keyword: str, pattern: str) -> bool:
+    """Whether the last *keyword* instruction matches *pattern* as a whole: for USER and CMD, the one that runs."""
+    found = [ln for ln in instructions(dockerfile) if re.match(rf"{keyword}\b", ln, re.IGNORECASE)]
+    return bool(found) and re.fullmatch(pattern, found[-1], re.IGNORECASE) is not None
+
+
+def test_only_the_last_user_and_cmd_count():
+    text = 'FROM x\nUSER retina\nCMD ["a:app"]\nUSER root\nCMD ["b:app"]\n'
+    assert not last_is(text, "USER", r"USER\s+retina") and last_is(text, "USER", r"USER\s+root")
+    assert not last_is(text, "CMD", r'CMD\s+\["a:app"\]') and last_is(text, "CMD", r'CMD\s+\["b:app"\]')
+    assert not last_is("FROM x\n", "USER", r"USER\s+retina")
+
+
+def test_a_blank_line_inside_a_continuation_does_not_end_the_instruction():
+    assert instructions("FROM x\nRUN a \\\n\n    && b\n")[1:] == ["RUN a      && b"]
+
+
 def env_sets(dockerfile: str, name: str, value: str) -> bool:
     """Whether an ENV instruction sets *name* to exactly *value* (``NAME=value``, the form these images use)."""
     return has(dockerfile, rf"ENV\s+(.*\s)?{name}={re.escape(value)}(\s.*)?")
@@ -63,6 +90,8 @@ def dockerignore_entries() -> list[str]:
 def test_the_dockerfile_checks_ignore_comments_and_match_whole_instructions():
     text = "FROM x\n# USER retina\n#VOLUME /models/insightface\nUSER retina-root\nENV A=1 \\\n    HOME=/tmp/x\n"
     assert not has(text, r"USER\s+retina") and not has(text, r"VOLUME\s+/models/insightface")
+    # A Dockerfile's text is compared; no file under /tmp is opened.
+    # nosemgrep: predictable-tmp
     assert not env_sets(text, "HOME", "/tmp") and env_sets(text, "HOME", "/tmp/x") and env_sets(text, "A", "1")
     assert not env_sets("ENV CUDA_VISIBLE_DEVICES=0", "CUDA_VISIBLE_DEVICES", "")
     assert env_sets("ENV A=1 \\\n    CUDA_VISIBLE_DEVICES= \\\n    B=2", "CUDA_VISIBLE_DEVICES", "")
@@ -85,10 +114,10 @@ def test_user_cmd_and_env_come_from_the_final_stage_only():
 @pytest.mark.parametrize("image", IMAGES)
 def test_each_dockerfile_runs_its_module_on_the_cpu(image):
     text = (ROOT / "images" / image / "Dockerfile").read_text()
-    assert has(text, rf"CMD\s+\[.*\"argus_retina\.{image}:app\".*\]")
+    assert last_is(text, "CMD", rf"CMD\s+\[.*\"argus_retina\.{image}:app\".*\]")
     assert env_sets(text, "CUDA_VISIBLE_DEVICES", "")
     assert env_sets(text, "ARGUS_RETINA_COMMIT", "${COMMIT}")  # /health names the source (AGPL section 13)
-    assert has(text, r"USER\s+retina")
+    assert last_is(text, "USER", r"USER\s+retina")
 
 
 def assignment(text: str, pattern: str) -> str | None:
@@ -106,12 +135,21 @@ def assignment(text: str, pattern: str) -> str | None:
     return None
 
 
+MAKE_ASSIGN = r"\s*(?::{1,3}=|\?=|=)\s*"
+
+
+def test_the_makefile_pin_is_read_whatever_its_assignment_operator():
+    for line in ("X:=ab", "X := ab", "X ?= ab", "X = ab", "X  ::=  ab"):
+        assert assignment(line, rf"X{MAKE_ASSIGN}(ab)") == "ab", line
+    assert assignment("X += ab", rf"X{MAKE_ASSIGN}(ab)") is None
+
+
 def test_nudenet_weights_are_pinned_the_same_in_the_dockerfile_and_makefile():
     docker = (ROOT / "images" / "nudenet" / "Dockerfile").read_text()
     make = (ROOT / "Makefile").read_text()
     pin = r"([0-9a-f]{64})"
     assert assignment(docker, rf"ARG NUDENET_640M_SHA256={pin}") == NUDENET_640M_SHA256
-    assert assignment(make, rf"NUDENET_640M_SHA256 := {pin}") == NUDENET_640M_SHA256
+    assert assignment(make, rf"NUDENET_640M_SHA256{MAKE_ASSIGN}{pin}") == NUDENET_640M_SHA256
 
 
 def test_a_pin_in_a_comment_or_a_longer_token_is_not_that_assignment():
@@ -340,8 +378,10 @@ def test_the_faces_image_bakes_in_no_weights_and_is_built_for_the_gpu():
     text = (ROOT / "images" / "faces" / "Dockerfile").read_text()
     steps = "\n".join(instructions(text))
     assert fetched_weights(text) == []
-    assert has(text, r'CMD\s+\[.*"argus_retina\.faces:app".*\]') and has(text, r"VOLUME\s+/models/insightface")
-    assert env_sets(text, "ARGUS_RETINA_COMMIT", "${COMMIT}") and has(text, r"USER\s+retina")
+    assert last_is(text, "CMD", r'CMD\s+\[.*"argus_retina\.faces:app".*\]') and has(
+        text, r"VOLUME\s+/models/insightface"
+    )
+    assert env_sets(text, "ARGUS_RETINA_COMMIT", "${COMMIT}") and last_is(text, "USER", r"USER\s+retina")
     assert not re.search(r"\bCUDA_VISIBLE_DEVICES\b", steps)
     assert re.search(r"pip install .*\bonnxruntime-gpu==1\.20\.2\b", steps)
     # ORT 1.20 links CUDA 12 and cuDNN 9 without installing them: the image ships NVIDIA's wheels and their lib/ dirs
@@ -357,9 +397,13 @@ def test_the_singguard_image_bakes_in_no_weights_and_runs_its_module():
     text = (ROOT / "images" / "singguard" / "Dockerfile").read_text()
     assert fetched_weights(text) == []
     steps = "\n".join(instructions(text))
-    assert has(text, r'CMD\s+\[.*"argus_retina\.singguard:app".*\]') and has(text, r"VOLUME\s+/models/singguard")
-    assert env_sets(text, "ARGUS_RETINA_COMMIT", "${COMMIT}") and has(text, r"USER\s+retina")
+    assert last_is(text, "CMD", r'CMD\s+\[.*"argus_retina\.singguard:app".*\]') and has(
+        text, r"VOLUME\s+/models/singguard"
+    )
+    assert env_sets(text, "ARGUS_RETINA_COMMIT", "${COMMIT}") and last_is(text, "USER", r"USER\s+retina")
     assert not re.search(r"\bCUDA_VISIBLE_DEVICES\b", steps)  # a GPU image: the card stays visible
+    # A Dockerfile's ENV is read; no file under /tmp is opened.
+    # nosemgrep: predictable-tmp
     assert env_sets(text, "HOME", "/tmp")  # the user has no home, and Triton writes its cache there
     assert re.search(r"torch==[\d.]+ torchvision==[\d.]+ --index-url https://download\.pytorch\.org/whl/cu\d+", steps)
 

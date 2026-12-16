@@ -242,7 +242,7 @@ class NotReady(RuntimeError):
 
 
 async def form_images(form: Any) -> list[bytes]:
-    """Multipart file parts in the order they were sent (``f1``, ``f2``, ...)."""
+    """Every multipart file part in the order it was sent (callers name them ``f1``, ``f2``, ...; the name isn't read)."""
     blobs: list[bytes] = []
     for _key, item in form.multi_items():
         if hasattr(item, "read"):

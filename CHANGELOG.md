@@ -9,6 +9,10 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 - **Property-based tests** (#75, [Hypothesis](https://hypothesis.readthedocs.io), a new `dev` dependency) for SingGuard's prompt neutralizing and verdict parsing, the C2PA report, both image decoders and the OCR boxes, and two model-based tests: the `Resident` lifecycle (loads, leased loads, requests, unloads and wakes, with a loader and a lease that can fail) and the two priority gates (arrivals, classes, releases, cancellations). CI runs a fixed set of examples; a local run draws new ones, and `HYPOTHESIS_PROFILE=deep` runs thousands per test. They need no GPU and no weights.
 
+### Fixed
+
+- **The startup warning about the GPU lease lock names a missing directory as missing**, and stays quiet when the lease can make the directory itself.
+
 ### Changed
 
 - **Python 3.13 in every image; 3.12 is the floor** (`requires-python = ">=3.12"`, was `>=3.11`). The eight images build `FROM python:3.13-slim` (was 3.12), CI tests 3.12 and 3.13 (was 3.11 and 3.12), and ruff targets `py312`. Every image's pinned requirements resolve to binary wheels on 3.13, unchanged; insightface is still built from source in the faces image.

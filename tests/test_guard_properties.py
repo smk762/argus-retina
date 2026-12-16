@@ -334,8 +334,13 @@ def test_shortened_and_run_on_answers_name_their_heading(headings, data) -> None
     title = data.draw(st.sampled_from(headings))
     cut = data.draw(st.integers(0, len(title)))
     tail = data.draw(st.sampled_from([", since it shows one", ": clearly", " - yes", ".", " (see step 2)"]))
+    found = guard._titles(policy)
     for answer in (title[:cut], title + tail):
         rule = guard._rule_title(answer, policy)
+        # A heading is named when the answer is one in full, or else fits exactly one. A cut too short, or mid-word,
+        # fits none and names none.
+        named = any(h.casefold() == answer.casefold() for h in found)
+        assert (rule is not None) == (named or bool(answer) and len([h for h in found if fits(answer, h)]) == 1)
         if rule is not None:
             assert_a_rule_of(rule, answer, policy)
 
