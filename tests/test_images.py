@@ -362,7 +362,46 @@ def test_the_gpu_images_mount_the_suite_file_directory_readable_by_its_group():
         assert not any("suite.env" in str(v) for v in svc["volumes"]), name  # never the file itself
 
 
+ADMIN_SWITCH = "ARGUS_ADMIN_INSECURE"
+
+
+def _admin_switch_sources(svc: dict, root: Path = ROOT) -> list[str]:
+    """Every way compose would hand ``ARGUS_ADMIN_INSECURE`` to this service: ``environment`` (list or mapping) and
+    each ``env_file`` (a string, a list, or the long form with ``path``), read relative to the compose file.
+
+    An env_file that isn't there to read (``.env`` is gitignored, and so absent in CI) counts too: whatever a host
+    put in it would reach the container.
+    """
+    env = svc.get("environment") or []
+    entries = [f"{k}={v}" for k, v in env.items()] if isinstance(env, dict) else [str(e) for e in env]
+    found = [f"environment: {e}" for e in entries if ADMIN_SWITCH in e]
+    files = svc.get("env_file") or []
+    for entry in [files] if isinstance(files, (str, dict)) else files:
+        path = str(entry["path"] if isinstance(entry, dict) else entry)
+        if not (root / path).is_file():
+            found.append(f"env_file: {path} can't be read here, so it may carry the switch")
+        elif re.search(rf"^\s*(?:export\s+)?{ADMIN_SWITCH}\b", (root / path).read_text(), re.MULTILINE):
+            found.append(f"env_file: {path}")
+    return found
+
+
 def test_compose_never_passes_the_insecure_admin_switch_through():
     """ARGUS_ADMIN_INSECURE opens /admin/* with no token: a stray value in .env must not reach a container."""
     for name, svc in _compose().items():
-        assert not any(str(e).startswith("ARGUS_ADMIN_INSECURE") for e in svc.get("environment", [])), name
+        assert _admin_switch_sources(svc) == [], name
+
+
+def test_the_admin_switch_check_reads_env_files_and_both_environment_forms(tmp_path):
+    (tmp_path / "dev.env").write_text("# local\nexport ARGUS_ADMIN_INSECURE=1\n")
+    (tmp_path / "clean.env").write_text("ARGUS_PEER=faces\n# ARGUS_ADMIN_INSECURE=1 is commented out\n")
+
+    def sources(**svc) -> list[str]:
+        return _admin_switch_sources(svc, tmp_path)
+
+    assert sources(environment=["ARGUS_PEER=faces"], env_file=["clean.env"]) == []
+    assert sources(environment=["ARGUS_ADMIN_INSECURE"])  # passed through from the host
+    assert sources(environment={"ARGUS_ADMIN_INSECURE": "${ARGUS_ADMIN_INSECURE:-}"})
+    assert sources(env_file="dev.env")
+    assert sources(env_file=["clean.env", "dev.env"]) == ["env_file: dev.env"]
+    assert sources(env_file=[{"path": "dev.env", "required": False}])
+    assert sources(env_file=".env")  # not in the tree: its contents can't be vouched for
