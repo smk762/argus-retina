@@ -22,3 +22,5 @@ def _admin_routes_open(monkeypatch):
     would; the tests of the gate take the variable away again."""
     monkeypatch.delenv("ARGUS_ADMIN_TOKEN", raising=False)
     monkeypatch.setenv("ARGUS_ADMIN_INSECURE", "1")
+    monkeypatch.setenv("UVICORN_HOST", "127.0.0.1")  # the opt-out counts on loopback only
+    monkeypatch.setenv("ARGUS_PUBLISHED_BIND", "127.0.0.1")

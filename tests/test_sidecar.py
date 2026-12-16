@@ -522,6 +522,37 @@ def test_admin_routes_are_closed_without_a_token_unless_opened(monkeypatch):
     assert c.post("/admin/unload").status_code == 200
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ARGUS_ADMIN_INSECURE", "true"),  # only exactly 1
+        ("UVICORN_HOST", "0.0.0.0"),
+        ("UVICORN_HOST", None),  # the images: --host on the command line, so the listen address is taken to be open
+        ("ARGUS_PUBLISHED_BIND", "0.0.0.0"),
+        ("ARGUS_PUBLISHED_BIND", None),
+    ],
+)
+def test_the_admin_opt_out_counts_on_loopback_only(monkeypatch, caplog, name, value):
+    if value is None:
+        monkeypatch.delenv(name)
+    else:
+        monkeypatch.setenv(name, value)
+    c, r = gpu_client()
+    r.load()
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        assert c.post(path).status_code == 503, path
+    assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
+
+
+@pytest.mark.parametrize("token", ["", "   "])
+def test_a_blank_admin_token_is_no_token(monkeypatch, token):
+    monkeypatch.delenv("ARGUS_ADMIN_INSECURE")
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", token)  # what compose's ${ARGUS_ADMIN_TOKEN:-} passes when unset
+    c, r = gpu_client()
+    r.load()
+    assert c.post("/admin/unload", headers={"Authorization": "Bearer "}).status_code == 503
+
+
 def test_admin_insecure_does_not_waive_a_token_that_is_set(monkeypatch):
     c, r = gpu_client()
     r.load()

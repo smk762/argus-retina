@@ -247,10 +247,13 @@ def lock_warning(env: Mapping[str, str] = os.environ) -> str | None:
         if os.access(lock, os.R_OK | os.W_OK):
             return None
         problem = "can't be opened"
-    elif os.access(lock.parent, os.W_OK | os.X_OK):
-        return None
     else:
-        problem = "can't be created (its directory isn't writable)"
+        # The lease makes a missing directory, so what has to be writable is the nearest one that is there.
+        there = next((d for d in lock.parents if d.exists()), lock.parent)
+        if os.access(there, os.W_OK | os.X_OK):
+            return None
+        fault = "isn't writable" if there == lock.parent else "is missing"
+        problem = f"can't be created (its directory {fault})"
     return (
         f"the GPU lease lock {lock} {problem} by uid {os.getuid()}, so a lease that falls back to it will be refused: "
         "make the host's ARGUS_GPU_LOCK_DIR root:argus mode 2770 and join group 8120 (see the README)"

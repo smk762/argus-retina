@@ -113,10 +113,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          prerelease=""
-          case "$tag" in *-*|*rc*|*a[0-9]*|*b[0-9]*|*dev*) prerelease="--prerelease" ;; esac
+          prerelease=false
+          case "$tag" in *-*|*rc*|*a[0-9]*|*b[0-9]*|*dev*) prerelease=true ;; esac
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --notes-file notes.md
+            gh release edit "$tag" --notes-file notes.md --prerelease="$prerelease"
           else
-            gh release create "$tag" --verify-tag --title "$tag" --notes-file notes.md $prerelease
+            gh release create "$tag" --verify-tag --title "$tag" --notes-file notes.md --prerelease="$prerelease"
           fi

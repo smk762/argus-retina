@@ -23,8 +23,8 @@ order within a class; none is pre-empted once it starts. No header is ``interact
 
 An image that holds VRAM (``Resident(..., device="gpu")``) also serves argus-cortex's resident admin routes,
 ``POST /admin/unload``, ``/admin/evict`` and ``/admin/wake``, behind ``Authorization: Bearer $ARGUS_ADMIN_TOKEN``
-(closed with a 503 while the token is unset, unless ``ARGUS_ADMIN_INSECURE=1`` opens them for local development, as
-argus-echo's engines do). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
+(``argus_cortex.auth.admin_bearer``: closed with a 503 while the token is unset. The one exception is for local
+development: ``ARGUS_ADMIN_INSECURE`` exactly ``1``, with ``UVICORN_HOST`` and ``ARGUS_PUBLISHED_BIND`` both loopback). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
 runs; evict answers 501, as there is no CPU stage to evict to. After an unload the next request loads the model again.
 Only the admin routes take a token: ``/infer``, ``/health`` and each image's own route answer anyone who can reach the
 port, so publish it only where every host that can reach it may use it.
@@ -264,7 +264,7 @@ async def _read_part(item: Any, limit: int) -> bytes:
 
 
 async def form_images(form: Any) -> list[bytes]:
-    """Multipart file parts in the order they were sent (``f1``, ``f2``, ...).
+    """Every multipart file part in the order it was sent (callers name them ``f1``, ``f2``, ...; the name isn't read).
 
     At most ``MAX_IMAGE_PARTS`` file parts, each at most ``MAX_PART_BYTES``, and ``MAX_UPLOAD_BYTES`` together.
     A larger upload is 413. Parts are read in chunks, so an over-size body is not held first.
@@ -657,22 +657,27 @@ def create_app(
     return app
 
 
-def admin_insecure() -> bool:
-    """Whether ``ARGUS_ADMIN_INSECURE`` opens the admin routes while no ``ARGUS_ADMIN_TOKEN`` is set."""
-    return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
+def listen_host() -> str:
+    """The address the server is taken to listen on, for the admin opt-out: ``UVICORN_HOST``, else ``0.0.0.0``.
+
+    uvicorn reads ``UVICORN_HOST`` as its ``--host``. The images pass ``--host 0.0.0.0`` and don't set it, so there the
+    opt-out never applies and ``/admin/*`` always needs the token.
+    """
+    return os.environ.get("UVICORN_HOST", "0.0.0.0")
 
 
 def warn_if_admin_open(log: logging.Logger) -> bool:
-    """Say loudly at startup that ``ARGUS_ADMIN_INSECURE`` leaves the admin routes open to anyone. True when it does.
+    """Say loudly at startup that the development opt-out leaves the admin routes open. True when it does.
 
-    The switch is still read on every request; this only makes a stray value visible in the log.
+    The opt-out is still read on every request; this only makes it visible in the log.
     """
     from argus_cortex import settings  # noqa: PLC0415 - CPU images serve no admin routes
+    from argus_cortex.auth import admin_insecure_refusal  # noqa: PLC0415
 
-    if not admin_insecure() or settings.get("ARGUS_ADMIN_TOKEN"):
+    if (settings.get("ARGUS_ADMIN_TOKEN") or "").strip() or admin_insecure_refusal(listen_host()) is not None:
         return False
     log.warning(
-        "ARGUS_ADMIN_INSECURE is set and ARGUS_ADMIN_TOKEN is not: /admin/unload and /admin/wake answer anyone who "
+        "ARGUS_ADMIN_INSECURE=1 and ARGUS_ADMIN_TOKEN is not set: /admin/unload and /admin/wake answer anyone who "
         "can reach this port. For local development only."
     )
     return True
@@ -685,17 +690,11 @@ def add_admin_routes(app: FastAPI, resident: Resident) -> None:
     bitsandbytes model can't move to the CPU). So ``/admin/evict`` refuses with 501 and changes nothing, rather than
     unloading under a name that promises a warm model, and a manifest declares only ``unload_path`` and ``warm_path``.
     """
-    from argus_cortex.auth import bearer  # noqa: PLC0415 - CPU images need no admin
+    from argus_cortex.auth import admin_bearer  # noqa: PLC0415 - CPU images need no admin
 
-    # Closed (503) while ARGUS_ADMIN_TOKEN is unset, unless ARGUS_ADMIN_INSECURE=1 opens them for local development:
-    # the rule argus-echo's engines follow. Both are read on every request, so neither needs a restart.
-    closed = bearer("ARGUS_ADMIN_TOKEN")
-    opened = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=True)
-
-    async def require_admin(request: Request) -> None:
-        await (opened if admin_insecure() else closed)(request)
-
-    admin = [Depends(require_admin)]
+    # The suite's rule (argus_cortex.auth): a set token is required, and without one the routes are closed (503) unless
+    # the development opt-out holds, on loopback only. Read on every request, so a change needs no restart.
+    admin = [Depends(admin_bearer("ARGUS_ADMIN_TOKEN", listen_host=listen_host))]
 
     def act(action: Callable[[], bool | None]) -> Callable[[], Any]:
         async def route() -> Any:

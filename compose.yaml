@@ -85,9 +85,9 @@ services:
   singguard:
     # The one GPU image, so it starts only with `docker compose --profile gpu up -d`. No weights in the image: the
     # first start fetches SingGuard-4b (8.9 GB) into the volume and checks every file's sha256; later starts reuse it.
-    # Set ARGUS_ADMIN_TOKEN so argus-iris can unload it: without one /admin/* answers 503. ARGUS_ADMIN_INSECURE=1 opens
-    # them with no token, for local development only, so it is not passed through here: a stray value in .env must not
-    # open them. Set it in a compose override file when you want it.
+    # Set ARGUS_ADMIN_TOKEN so argus-iris can unload it: without one /admin/* answers 503. The server listens on
+    # 0.0.0.0 in its container, so ARGUS_ADMIN_INSECURE can't open them here (it works on loopback only), and it is not
+    # passed through.
     image: ghcr.io/smk762/argus-retina-singguard:${RETINA_TAG:-latest}
     build:
       context: .
