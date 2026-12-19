@@ -556,6 +556,17 @@ def test_the_admin_opt_out_counts_on_loopback_only(monkeypatch, caplog, name, va
     assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
 
 
+@pytest.mark.parametrize("argv_host", [["--host", "0.0.0.0"], ["--host=0.0.0.0"]])
+def test_the_admin_opt_out_follows_uvicorns_host_flag_not_uvicorn_host(monkeypatch, caplog, argv_host):
+    """The images pass ``--host 0.0.0.0``. ``UVICORN_HOST=127.0.0.1`` must not open ``/admin/*`` on that bind."""
+    monkeypatch.setattr(sys, "argv", ["uvicorn", "argus_retina.singguard:app", *argv_host, "--port", "8080"])
+    c, r = gpu_client()
+    r.load()
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        assert c.post(path).status_code == 503, path
+    assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
+
+
 @pytest.mark.parametrize("token", ["", "   "])
 def test_a_blank_admin_token_is_no_token(monkeypatch, token):
     monkeypatch.delenv("ARGUS_ADMIN_INSECURE")

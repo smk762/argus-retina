@@ -26,7 +26,7 @@ order within a class; none is pre-empted once it starts. No header is ``interact
 An image that holds VRAM (``Resident(..., device="gpu")``) also serves argus-cortex's resident admin routes,
 ``POST /admin/unload``, ``/admin/evict`` and ``/admin/wake``, behind ``Authorization: Bearer $ARGUS_ADMIN_TOKEN``
 (``argus_cortex.auth.admin_bearer``: closed with a 503 while the token is unset. The one exception is for local
-development: ``ARGUS_ADMIN_INSECURE`` exactly ``1``, with ``UVICORN_HOST`` and ``ARGUS_PUBLISHED_BIND`` both loopback). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
+development: ``ARGUS_ADMIN_INSECURE`` exactly ``1``, with the listen address (``--host``, else ``UVICORN_HOST``) and ``ARGUS_PUBLISHED_BIND`` both loopback). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
 runs; evict answers 501, as there is no CPU stage to evict to. After an unload the next request loads the model again.
 Only the admin routes take a token: ``/infer``, ``/health`` and each image's own route answer anyone who can reach the
 port, so publish it only where every host that can reach it may use it.
@@ -41,6 +41,7 @@ import heapq
 import itertools
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -683,11 +684,20 @@ def create_app(
 
 
 def listen_host() -> str:
-    """The address the server is taken to listen on, for the admin opt-out: ``UVICORN_HOST``, else ``0.0.0.0``.
+    """The address the server listens on, for the admin opt-out.
 
-    uvicorn reads ``UVICORN_HOST`` as its ``--host``. The images pass ``--host 0.0.0.0`` and don't set it, so there the
-    opt-out never applies and ``/admin/*`` always needs the token.
+    An explicit ``--host`` wins, as it does for uvicorn: the images pass ``--host 0.0.0.0``, so there the opt-out never
+    applies even if ``UVICORN_HOST`` is loopback. Else ``UVICORN_HOST``. With neither, the address is taken to be
+    ``0.0.0.0``, so the opt-out stays closed.
     """
+    args = sys.argv[1:]
+    for i, arg in enumerate(args):
+        if arg == "--host" and i + 1 < len(args) and not args[i + 1].startswith("-"):
+            return args[i + 1]
+        if arg.startswith("--host="):
+            value = arg.split("=", 1)[1]
+            if value:
+                return value
     return os.environ.get("UVICORN_HOST", "0.0.0.0")
 
 

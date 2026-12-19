@@ -12,6 +12,8 @@ section here becomes its GitHub Release notes, and the release fails before push
 ### Fixed
 
 - **The startup warning about the GPU lease lock names a missing directory as missing**, and stays quiet when the lease can make the directory itself.
+- **The admin opt-out follows uvicorn's `--host`**, not only `UVICORN_HOST`. The images pass `--host 0.0.0.0`, so setting `UVICORN_HOST=127.0.0.1` no longer opens `/admin/*` on that bind.
+- **SingGuard joins each pinned weights name with `safe_join`** before it checks or unlinks the file, so a name that leaves the revision directory is refused.
 
 ### Changed
 

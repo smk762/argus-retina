@@ -14,6 +14,7 @@ import sys
 import types
 
 import pytest
+from argus_cortex.fs import PathRefused
 from argus_cortex.gpu_wire import ResidentHealth
 from argus_cortex.moderation.singguard import to_result
 from fastapi.testclient import TestClient
@@ -229,6 +230,16 @@ def test_weights_that_dont_match_are_removed_and_refused(pinned, tmp_path):
         singguard.weights(tmp_path)
     root = tmp_path / singguard.REVISION
     assert not (root / "model.safetensors").exists() and not (root / singguard.VERIFIED).exists()
+
+
+def test_a_pin_name_that_leaves_the_revision_dir_is_not_unlinked(pinned, tmp_path, monkeypatch):
+    """``verify`` returns names from ``FILES``; a name with ``..`` must not make ``weights`` unlink beside the pin."""
+    outside = tmp_path / "secret"
+    outside.write_bytes(b"keep me")
+    monkeypatch.setattr(singguard, "FILES", {**singguard.FILES, "../secret": "0" * 64})
+    with pytest.raises(PathRefused):
+        singguard.weights(tmp_path)
+    assert outside.read_bytes() == b"keep me"
 
 
 def test_a_changed_pin_checks_the_files_again(pinned, tmp_path, monkeypatch):
