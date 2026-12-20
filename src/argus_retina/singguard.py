@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from argus_cortex import settings
+from argus_cortex.fs import safe_join
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
@@ -116,7 +117,7 @@ def verify(root: Path) -> list[str]:
     """The pinned files under *root* that are missing or don't match their sha256."""
     bad = []
     for name, want in FILES.items():
-        path = root / name
+        path = safe_join(root, name)
         if not path.is_file() or _sha256(path) != want:
             bad.append(name)
     return bad
@@ -146,7 +147,7 @@ def weights(base: Path = DIR) -> Path:
         bad = verify(root)
         if bad:
             for name in bad:
-                (root / name).unlink(missing_ok=True)
+                safe_join(root, name).unlink(missing_ok=True)
             marker.unlink(missing_ok=True)
             raise RuntimeError(f"{MODEL_ID}@{REVISION[:7]}: sha256 mismatch for {', '.join(bad)}")
     marker.write_text(manifest)

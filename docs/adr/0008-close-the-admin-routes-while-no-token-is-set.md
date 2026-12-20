@@ -32,7 +32,7 @@ No other options are recorded.
 
 - No `ARGUS_ADMIN_TOKEN`: the admin routes answer `503` ("this route is closed").
 - `ARGUS_ADMIN_INSECURE` exactly `1` opens them without a token, for local development only, and only while the server
-  listens on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` is loopback. This is argus-cortex's `admin_bearer`,
+  listens on loopback (`--host`, else `UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` is loopback. This is argus-cortex's `admin_bearer`,
   the suite's one rule. It replaces the check retina wrote by hand, which also took `true` and `yes` on any address.
 - A token that is set is always required. `ARGUS_ADMIN_INSECURE` doesn't waive it.
 - The settings are read on every request (#38), from the environment or else the suite file.
