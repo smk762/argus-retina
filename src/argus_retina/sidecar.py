@@ -232,6 +232,10 @@ class AsyncPriorityGate:
             counts[priority] += 1
         return counts
 
+    def in_flight(self) -> int:
+        """Calls that hold the gate or wait for it. ``/admin/unload`` treats them as busy."""
+        return (1 if self._held else 0) + len(self._waiting)
+
 
 def request_priority(request: Request) -> str:
     """The caller's ``X-Argus-Priority``: ``interactive`` when absent or blank, a 400 when not a known class."""
@@ -502,8 +506,9 @@ class Resident:
         """Drop the model and free what it held. True when something was freed, False when it was already unloaded.
 
         A CPU image never unloads: the call returns False and the model stays, so the next request is still served.
-        Raises ``Busy`` while work runs or waits, and ``NotReady`` while a GPU model is loading. A model that failed to
-        load has nothing to free: it stays ``error``, with its reason, so ``/health`` still reports the failure.
+        Raises ``Busy`` while work runs or waits, including a call that holds or waits at the admission gate, and
+        ``NotReady`` while a GPU model is loading. A model that failed to load has nothing to free: it stays ``error``,
+        with its reason, so ``/health`` still reports the failure.
 
         The state is ``unloaded`` before ``release`` runs. A failure there (``torch.cuda.empty_cache``) is logged; the
         model stays dropped, and the next request loads it again.
@@ -516,8 +521,11 @@ class Resident:
             if not self._lock.acquire(blocking=False):
                 raise Busy(max(self._busy, 1))
             try:
-                if self._busy:  # a request waiting for the lock counts: it was accepted
-                    raise Busy(self._busy)
+                admitted = self.admission.in_flight()
+                if (
+                    self._busy or admitted
+                ):  # a request waiting for the lock or the admission gate counts: it was accepted
+                    raise Busy(max(self._busy, admitted))
                 freed, self._model = self._model is not None, None
                 if freed or self.state != "error":  # nothing freed from a failed load: its failure stays reported
                     self.state, self.error = "unloaded", ""
@@ -534,11 +542,19 @@ class Resident:
         return freed
 
     def wake(self) -> None:
-        """Load the model now, if it isn't loaded. Raises ``Busy``, or ``NotReady`` when it is loading or fails."""
+        """Load the model now, if it isn't loaded. Raises ``Busy``, or ``NotReady`` when it is loading or fails.
+
+        A CPU model that failed to load is not retried, as ``run`` does not retry it either.
+        """
         if self._model is not None:
             return
         if self.state == "loading":
             raise NotReady(f"{self.name} is loading")
+        if self.device == "cpu" and self.state == "error":
+            # run() does not retry a failed CPU load; wake() must not open a second path that does.
+            raise NotReady(
+                f"{self.name} is {self.state}: {self.error}" if self.error else f"{self.name} is {self.state}"
+            )
         if not self._lock.acquire(blocking=False):
             raise Busy(max(self._busy, 1))
         try:
@@ -687,17 +703,29 @@ def listen_host() -> str:
     """The address the server listens on, for the admin opt-out.
 
     An explicit ``--host`` wins, as it does for uvicorn: the images pass ``--host 0.0.0.0``, so there the opt-out never
-    applies even if ``UVICORN_HOST`` is loopback. Else ``UVICORN_HOST``. With neither, the address is taken to be
-    ``0.0.0.0``, so the opt-out stays closed.
+    applies even if ``UVICORN_HOST`` is loopback. The last ``--host`` wins, as it does for uvicorn. A ``--host`` with no
+    usable value is taken as ``0.0.0.0``, so the opt-out stays closed. Else ``UVICORN_HOST``. With neither, the address
+    is taken to be ``0.0.0.0``, so the opt-out stays closed.
     """
     args = sys.argv[1:]
-    for i, arg in enumerate(args):
-        if arg == "--host" and i + 1 < len(args) and not args[i + 1].startswith("-"):
-            return args[i + 1]
+    host: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--host":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                host = args[i + 1]
+                i += 2
+                continue
+            return "0.0.0.0"
         if arg.startswith("--host="):
             value = arg.split("=", 1)[1]
-            if value:
-                return value
+            if not value:
+                return "0.0.0.0"
+            host = value
+        i += 1
+    if host is not None:
+        return host
     return os.environ.get("UVICORN_HOST", "0.0.0.0")
 
 

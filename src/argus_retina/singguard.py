@@ -24,13 +24,15 @@ Qwen3-VL-4B-Instruct).
 
 from __future__ import annotations
 
+import fcntl
 import gc
 import hashlib
 import json
 import os
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -123,35 +125,53 @@ def verify(root: Path) -> list[str]:
     return bad
 
 
+_FETCH_LOCK = threading.Lock()  # one fetch in this process; flock covers another process on the same volume
+
+
+@contextmanager
+def _serialize_fetch(base: Path) -> Iterator[None]:
+    """One ``weights`` fetch or verify at a time on *base*, in this process and across processes."""
+    base.mkdir(parents=True, exist_ok=True)
+    lock_path = base / ".fetch.lock"
+    with _FETCH_LOCK, lock_path.open("a+b") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def weights(base: Path = DIR) -> Path:
     """The pinned SingGuard files, checked: from *base* when they match, else fetched into it first.
 
     The marker records which pin was checked. The bytes are hashed on every call, so a file changed after that
     check is fetched again rather than loaded. Raises RuntimeError when a file still doesn't match after fetching
-    (the bad files are removed, so the next load fetches them again).
+    (the bad files are removed, so the next load fetches them again). Concurrent callers on the same *base* wait
+    for the one in progress, so a verify never sees another's half-written download.
     """
-    root = base / REVISION
-    marker = root / VERIFIED
-    manifest = _manifest()
-    # A matching marker is not the check: anything that can write the volume can change a file and leave the marker.
-    bad = verify(root)
-    if marker.is_file() and marker.read_text() == manifest and not bad:
-        return root
-    if bad:
-        from huggingface_hub import snapshot_download  # noqa: PLC0415 - in the singguard image
-
-        resident.log.info("fetching %s@%s into %s", MODEL_ID, REVISION, root)
-        # HF_TOKEN from the environment or the suite file, handed to this one fetch rather than copied into os.environ.
-        token = settings.get("HF_TOKEN") or None
-        snapshot_download(MODEL_ID, revision=REVISION, local_dir=root, allow_patterns=list(FILES), token=token)
+    with _serialize_fetch(base):
+        root = base / REVISION
+        marker = root / VERIFIED
+        manifest = _manifest()
+        # A matching marker is not the check: anything that can write the volume can change a file and leave the marker.
         bad = verify(root)
+        if marker.is_file() and marker.read_text() == manifest and not bad:
+            return root
         if bad:
-            for name in bad:
-                safe_join(root, name).unlink(missing_ok=True)
-            marker.unlink(missing_ok=True)
-            raise RuntimeError(f"{MODEL_ID}@{REVISION[:7]}: sha256 mismatch for {', '.join(bad)}")
-    marker.write_text(manifest)
-    return root
+            from huggingface_hub import snapshot_download  # noqa: PLC0415 - in the singguard image
+
+            resident.log.info("fetching %s@%s into %s", MODEL_ID, REVISION, root)
+            # HF_TOKEN from the environment or the suite file, handed to this one fetch rather than copied into os.environ.
+            token = settings.get("HF_TOKEN") or None
+            snapshot_download(MODEL_ID, revision=REVISION, local_dir=root, allow_patterns=list(FILES), token=token)
+            bad = verify(root)
+            if bad:
+                for name in bad:
+                    safe_join(root, name).unlink(missing_ok=True)
+                marker.unlink(missing_ok=True)
+                raise RuntimeError(f"{MODEL_ID}@{REVISION[:7]}: sha256 mismatch for {', '.join(bad)}")
+        marker.write_text(manifest)
+        return root
 
 
 # --- the model -----------------------------------------------------------------------------------------------------
