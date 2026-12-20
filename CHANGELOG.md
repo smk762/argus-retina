@@ -11,6 +11,10 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Fixed
 
+- **The admin opt-out follows uvicorn's last `--host`**, and a `--host` with no usable value is taken as `0.0.0.0`, so a repeated or empty flag cannot open `/admin/*` on a bind the server is not using.
+- **`/admin/unload` is busy while an `/infer` call holds or waits at the admission gate**, not only after that call has entered `run`.
+- **`wake()` does not retry a failed CPU load**, matching `run()`.
+- **SingGuard serialises weight fetch and verify** on the volume, so two loaders cannot observe each other's half-written download.
 - **The startup warning about the GPU lease lock names a missing directory as missing**, and stays quiet when the lease can make the directory itself.
 - **The admin opt-out follows uvicorn's `--host`**, not only `UVICORN_HOST`. The images pass `--host 0.0.0.0`, so setting `UVICORN_HOST=127.0.0.1` no longer opens `/admin/*` on that bind.
 - **SingGuard joins each pinned weights name with `safe_join`** before it checks or unlinks the file, so a name that leaves the revision directory is refused.

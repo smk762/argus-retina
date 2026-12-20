@@ -231,6 +231,11 @@ class ResidentLifecycle(RuleBasedStateMachine):
 
     @rule(fails=st.booleans())
     def wake(self, fails: bool) -> None:
+        if self.device == "cpu" and self.state == "error":
+            # A failed CPU load is not retried: wake() refuses and leaves the reason.
+            with pytest.raises(NotReady, match="error"):
+                self.resident.wake()
+            return
         self._arm(load_fails=fails)
         was_loaded = self.loaded
         self._model_load()

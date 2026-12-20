@@ -388,6 +388,21 @@ def test_a_cpu_image_has_no_admin_routes():
     assert c.post("/admin/unload").status_code == 404
 
 
+def test_wake_does_not_retry_a_failed_cpu_load():
+    loads: list[int] = []
+
+    def load():
+        loads.append(1)
+        raise RuntimeError("no model")
+
+    r = Resident("NudeNet", load, {})
+    r.load()
+    assert r.state == "error" and loads == [1]
+    with pytest.raises(NotReady, match="error"):
+        r.wake()
+    assert loads == [1] and r.state == "error"
+
+
 def test_unloading_a_cpu_resident_leaves_it_servable():
     # CPU images never unload. Doing it anyway used to drop the model and leave every request 503, because only a
     # GPU resident loads again.
@@ -469,6 +484,35 @@ def test_an_unloaded_gpu_model_loads_on_the_next_request():
     r.unload()
     assert c.post("/infer", files=[("f1", ("a.png", png(), "image/png"))]).status_code == 200
     assert loads == [1, 1] and r.state == "gpu"
+
+
+def test_unload_while_an_infer_holds_the_admission_gate_is_a_409():
+    """A call that holds the admission gate has not yet incremented ``_busy``. Unload must still refuse."""
+    c, r = gpu_client()
+    r.load()
+    held, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        async def inner() -> None:
+            await r.admission.acquire()
+            held.set()
+            await asyncio.to_thread(done.wait)
+            r.admission.release()
+
+        asyncio.run(inner())
+
+    t = threading.Thread(target=hold)
+    t.start()
+    assert held.wait(5)
+    try:
+        resp = c.post("/admin/unload")
+        assert resp.status_code == 409
+        busy = ResidentBusyReply.model_validate(resp.json())
+        assert busy.active >= 1 and r.state == "gpu"
+    finally:
+        done.set()
+        t.join(5)
+    assert c.post("/admin/unload").status_code == 200
 
 
 def test_unload_while_busy_is_a_409_and_does_nothing():
@@ -560,6 +604,35 @@ def test_the_admin_opt_out_counts_on_loopback_only(monkeypatch, caplog, name, va
 def test_the_admin_opt_out_follows_uvicorns_host_flag_not_uvicorn_host(monkeypatch, caplog, argv_host):
     """The images pass ``--host 0.0.0.0``. ``UVICORN_HOST=127.0.0.1`` must not open ``/admin/*`` on that bind."""
     monkeypatch.setattr(sys, "argv", ["uvicorn", "argus_retina.singguard:app", *argv_host, "--port", "8080"])
+    c, r = gpu_client()
+    r.load()
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        assert c.post(path).status_code == 503, path
+    assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "argv_host",
+    [
+        ["--host", "127.0.0.1", "--host", "0.0.0.0"],
+        ["--host=127.0.0.1", "--host=0.0.0.0"],
+        ["--host", "127.0.0.1", "--host=0.0.0.0"],
+    ],
+)
+def test_the_admin_opt_out_follows_the_last_host_flag(monkeypatch, caplog, argv_host):
+    """uvicorn keeps the last ``--host``. An earlier loopback value must not open ``/admin/*`` on the later bind."""
+    monkeypatch.setattr(sys, "argv", ["uvicorn", "argus_retina.singguard:app", *argv_host, "--port", "8080"])
+    c, r = gpu_client()
+    r.load()
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        assert c.post(path).status_code == 503, path
+    assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
+
+
+@pytest.mark.parametrize("argv_host", [["--host"], ["--host", "--port", "8080"], ["--host="]])
+def test_an_empty_or_valueless_host_flag_keeps_the_admin_opt_out_closed(monkeypatch, caplog, argv_host):
+    """A ``--host`` with no usable value must not fall through to loopback ``UVICORN_HOST``."""
+    monkeypatch.setattr(sys, "argv", ["uvicorn", "argus_retina.singguard:app", *argv_host])
     c, r = gpu_client()
     r.load()
     for path in ("/admin/unload", "/admin/evict", "/admin/wake"):

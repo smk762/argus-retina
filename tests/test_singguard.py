@@ -11,6 +11,8 @@ import hashlib
 import io
 import os
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -203,6 +205,47 @@ def test_hf_token_from_the_suite_file_goes_to_the_fetch_not_the_environment(pinn
     singguard.weights(tmp_path / "models")
     assert sys.modules["huggingface_hub"].snapshot_download.tokens == ["hf_from_suite"]
     assert "HF_TOKEN" not in os.environ
+
+
+def test_concurrent_weight_fetches_do_not_overlap(pinned, tmp_path, monkeypatch):
+    """Two loaders on the same volume must not download into it at once: a verify would see a half-written file."""
+    _served, downloads = pinned
+    in_flight = 0
+    max_in_flight = 0
+    gate = threading.Lock()
+    real = sys.modules["huggingface_hub"].snapshot_download
+
+    def slow_download(*args, **kwargs):
+        nonlocal in_flight, max_in_flight
+        with gate:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        time.sleep(0.2)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            with gate:
+                in_flight -= 1
+
+    monkeypatch.setattr(sys.modules["huggingface_hub"], "snapshot_download", slow_download)
+    errors: list[BaseException] = []
+
+    def fetch() -> None:
+        try:
+            singguard.weights(tmp_path)
+        except BaseException as exc:  # noqa: BLE001 - collect so the other thread still joins
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fetch) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+        assert not t.is_alive()
+    assert errors == []
+    assert max_in_flight == 1
+    assert len(downloads) == 1
+    assert singguard.verify(tmp_path / singguard.REVISION) == []
 
 
 def test_weights_are_fetched_once_at_the_pinned_revision_and_checked(pinned, tmp_path):
