@@ -21,6 +21,7 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Changed
 
+- **argus-cortex 0.23 and argus-ci v1.4.0:** the cortex pin moves to `>=0.23.0,<0.24` (the GPU images pin `0.23.0` exactly), CI's reusable workflow to argus-ci v1.4.0, and SingGuard's weight check hashes with cortex's `sha256_file` instead of a local copy.
 - **`ARGUS_ADMIN_INSECURE` opens `/admin/*` on loopback only**, through argus-cortex's `admin_bearer` (ADR-0008). It must be exactly `1` (`true` and `yes` no longer count), with `UVICORN_HOST` and `ARGUS_PUBLISHED_BIND` both loopback. **Upgrading:** the images listen on `0.0.0.0`, so a container that relied on the switch now answers `503`; set `ARGUS_ADMIN_TOKEN`.
 - **CI and release:** the image build job's token is read-only and isn't left in the checkout, and re-running a release now sets its prerelease flag from the tag.
 

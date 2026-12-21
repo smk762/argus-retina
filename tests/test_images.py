@@ -371,7 +371,7 @@ def test_a_gpu_image_ships_its_manifest_where_cortex_finds_it(image):
     text = (ROOT / "images" / image / "Dockerfile").read_text()
     assert has(text, rf"COPY\s+images/{image}/gpu-tenant\.yaml\s+/app/gpu-tenant\.yaml")
     requirements = active_requirements((ROOT / "images" / image / "requirements.txt").read_text())
-    assert [r for r in requirements if r.startswith("argus-cortex[remote,gpu,yaml]==0.22.")], requirements
+    assert [r for r in requirements if r.startswith("argus-cortex[remote,gpu,yaml]==0.23.")], requirements
 
 
 def test_the_faces_image_bakes_in_no_weights_and_is_built_for_the_gpu():
@@ -449,7 +449,7 @@ def test_every_image_installs_cortex_for_the_health_route():
     import tomllib
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    assert "argus-cortex>=0.22.0,<0.23" in project["optional-dependencies"]["server"]
+    assert "argus-cortex>=0.23.0,<0.24" in project["optional-dependencies"]["server"]
     for image in ALL_IMAGES:
         assert '".[server]"' in (ROOT / "images" / image / "Dockerfile").read_text(), image
 
