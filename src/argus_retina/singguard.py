@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import fcntl
 import gc
-import hashlib
 import json
 import os
 import threading
@@ -38,6 +37,7 @@ from typing import Any, Literal
 
 from argus_cortex import settings
 from argus_cortex.fs import safe_join
+from argus_cortex.hashing import sha256_file
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
@@ -107,20 +107,12 @@ def _manifest() -> str:
     return json.dumps({"repo": MODEL_ID, "revision": REVISION, "files": FILES}, sort_keys=True)
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(8 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def verify(root: Path) -> list[str]:
     """The pinned files under *root* that are missing or don't match their sha256."""
     bad = []
     for name, want in FILES.items():
         path = safe_join(root, name)
-        if not path.is_file() or _sha256(path) != want:
+        if not path.is_file() or sha256_file(path, chunk_size=8 << 20) != want:
             bad.append(name)
     return bad
 
