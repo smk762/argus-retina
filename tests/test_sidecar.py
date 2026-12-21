@@ -495,16 +495,18 @@ def test_unload_while_an_infer_holds_the_admission_gate_is_a_409():
     def hold() -> None:
         async def inner() -> None:
             await r.admission.acquire()
-            held.set()
-            await asyncio.to_thread(done.wait)
-            r.admission.release()
+            try:
+                held.set()
+                await asyncio.to_thread(done.wait)
+            finally:
+                r.admission.release()
 
         asyncio.run(inner())
 
-    t = threading.Thread(target=hold)
+    t = threading.Thread(target=hold, daemon=True)
     t.start()
-    assert held.wait(5)
     try:
+        assert held.wait(5)
         resp = c.post("/admin/unload")
         assert resp.status_code == 409
         busy = ResidentBusyReply.model_validate(resp.json())
