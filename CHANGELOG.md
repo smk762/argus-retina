@@ -9,16 +9,6 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 - **Property-based tests** (#75, [Hypothesis](https://hypothesis.readthedocs.io), a new `dev` dependency) for SingGuard's prompt neutralizing and verdict parsing, the C2PA report, both image decoders and the OCR boxes, and two model-based tests: the `Resident` lifecycle (loads, leased loads, requests, unloads and wakes, with a loader and a lease that can fail) and the two priority gates (arrivals, classes, releases, cancellations). CI runs a fixed set of examples; a local run draws new ones, and `HYPOTHESIS_PROFILE=deep` runs thousands per test. They need no GPU and no weights.
 
-### Fixed
-
-- **The admin opt-out follows uvicorn's last `--host`**, and a `--host` with no usable value is taken as `0.0.0.0`, so a repeated or empty flag cannot open `/admin/*` on a bind the server is not using.
-- **`/admin/unload` is busy while an `/infer` call holds or waits at the admission gate**, not only after that call has entered `run`.
-- **`wake()` does not retry a failed CPU load**, matching `run()`.
-- **SingGuard serialises weight fetch and verify** on the volume, so two loaders cannot observe each other's half-written download.
-- **The startup warning about the GPU lease lock names a missing directory as missing**, and stays quiet when the lease can make the directory itself.
-- **The admin opt-out follows uvicorn's `--host`**, not only `UVICORN_HOST`. The images pass `--host 0.0.0.0`, so setting `UVICORN_HOST=127.0.0.1` no longer opens `/admin/*` on that bind.
-- **SingGuard joins each pinned weights name with `safe_join`** before it checks or unlinks the file, so a name that leaves the revision directory is refused.
-
 ### Changed
 
 - **argus-cortex 0.23 and argus-ci v1.4.0:** the cortex pin moves to `>=0.23.0,<0.24` (the GPU images pin `0.23.0` exactly), CI's reusable workflow to argus-ci v1.4.0, and SingGuard's weight check hashes with cortex's `sha256_file` instead of a local copy.
@@ -49,6 +39,12 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Fixed
 
+- **The admin opt-out follows uvicorn's last `--host`**, not only `UVICORN_HOST`, and a `--host` with no usable value is taken as `0.0.0.0`. The images pass `--host 0.0.0.0`, so a repeated or empty flag or `UVICORN_HOST=127.0.0.1` cannot open `/admin/*` on a bind the server is not using.
+- **`/admin/unload` is busy while an `/infer` call holds or waits at the admission gate**, not only after that call has entered `run`.
+- **`wake()` does not retry a failed CPU load**, matching `run()`.
+- **SingGuard serialises weight fetch and verify** on the volume, so two loaders cannot observe each other's half-written download.
+- **The startup warning about the GPU lease lock names a missing directory as missing**, and stays quiet when the lease can make the directory itself.
+- **SingGuard joins each pinned weights name with `safe_join`** before it checks or unlinks the file, so a name that leaves the revision directory is refused.
 - **An upload can no longer fill memory before it is decoded.** `form_images` reads each multipart part in chunks and answers 413 past 32 file parts, 32 MiB for one part, or 128 MiB for the batch. The request body itself is capped at 129 MiB as it arrives, so text fields and spooled files are bounded too. The pixel budget (`ARGUS_RETINA_MAX_PIXELS`) is unchanged.
 - **SingGuard hashes its weight files on every load.** The verified marker records which pin was checked; a file changed after that is fetched again instead of loaded.
 - **Faces stays on loopback when the other detectors are published.** `RETINA_BIND` no longer sets the faces address. `FACES_BIND` does, and it defaults to `127.0.0.1`. Set it to the broker's address when argus-iris has to reach `POST /faces`.
