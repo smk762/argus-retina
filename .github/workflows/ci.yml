@@ -37,8 +37,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: make weights
       - name: Free disk space
-        if: matrix.image == 'singguard'  # torch's CUDA wheels make a 9.4 GB image; the runner starts with about 14 GB free
+        if: matrix.image == 'singguard'  # torch's CUDA wheels make a 9.4 GB image; some runners start with about 14 GB free
         run: |
+          df -h /
+          free_gb=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          # The deletions take almost two minutes, and most runners now have far more room than the build needs.
+          if [ "$free_gb" -ge 40 ]; then echo "$free_gb GB free: enough"; exit 0; fi
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force
           df -h /
@@ -52,4 +56,6 @@ jobs:
             VERSION=0.0.0+ci
             COMMIT=${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          # Only from a push: no other branch can read a pull request's cache, and singguard's takes over four
+          # minutes to upload and pushes dev's out of the repo's 10 GB.
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.image) || '' }}
