@@ -5,6 +5,21 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Upgrading from 0.4.0
+
+Take this release's `compose.yaml` with its images: 0.4.0's images ignore the new setting names. On a host that runs SingGuard or faces, before starting them:
+
+1. Create `/run/argus-gpu` as `root:argus` mode `2770` with the tmpfiles.d line below, and change `ARGUS_GPU_LOCK_DIR` in `.env` if it names `/tmp/argus-gpu`. Switch every GPU service on the host together.
+2. Make `/etc/argus/suite.env` `root:argus` mode `640`, or it is not read.
+3. If the GPU broker is on plain `http://`, list its `host:port` in `ARGUS_PLAIN_HTTP_KEY_HOSTS`.
+4. Set `ARGUS_ADMIN_TOKEN` if you relied on `ARGUS_ADMIN_INSECURE`, which no longer opens `/admin/*` in a container.
+5. Set `FACES_BIND` if argus-iris or another host calls faces: `RETINA_BIND` no longer publishes it.
+6. Move `HF_TOKEN` from the suite file to SingGuard's own environment.
+
+For callers: an upload of more than 32 images, over 32 MiB for one image or over 128 MiB together is now a `413`. The old setting names still work, with a warning in the log.
+
 ### Added
 
 - **Property-based tests** (#75, [Hypothesis](https://hypothesis.readthedocs.io), a new `dev` dependency) for SingGuard's prompt neutralizing and verdict parsing, the C2PA report, both image decoders and the OCR boxes, and two model-based tests: the `Resident` lifecycle (loads, leased loads, requests, unloads and wakes, with a loader and a lease that can fail) and the two priority gates (arrivals, classes, releases, cancellations). CI runs a fixed set of examples; a local run draws new ones, and `HYPOTHESIS_PROFILE=deep` runs thousands per test. They need no GPU and no weights.
@@ -15,15 +30,13 @@ section here becomes its GitHub Release notes, and the release fails before push
   - The images no longer set these variables themselves, so an old name set on a container isn't overridden by the image. The defaults are the same, in the code.
   - Each one, `ARGUS_RETINA_MAX_PIXELS` included, can now also come from the suite file, and a blank value is the default. A blank model path or `FACES_PACK` used to be taken literally.
   - **Upgrading:** this `compose.yaml` passes the new names, which images up to 0.4.0 ignore. With `RETINA_TAG` at one of those, use that release's `compose.yaml`.
-- **argus-cortex 0.23 and argus-ci v1.4.0:** the cortex pin moves to `>=0.23.0,<0.24` (the GPU images pin `0.23.0` exactly), CI's reusable workflow to argus-ci v1.4.0, and SingGuard's weight check hashes with cortex's `sha256_file` instead of a local copy.
-- **`ARGUS_ADMIN_INSECURE` opens `/admin/*` on loopback only**, through argus-cortex's `admin_bearer` (ADR-0008). It must be exactly `1` (`true` and `yes` no longer count), with `UVICORN_HOST` and `ARGUS_PUBLISHED_BIND` both loopback. **Upgrading:** the images listen on `0.0.0.0`, so a container that relied on the switch now answers `503`; set `ARGUS_ADMIN_TOKEN`.
-- **CI and release:** the image build job's token is read-only and isn't left in the checkout, and re-running a release now sets its prerelease flag from the tag.
-
+- **argus-cortex 0.23**: the GPU images pin `argus-cortex[remote,gpu,yaml]==0.23.0` (was 0.18.1) and the `server` and `dev` extras `>=0.23.0,<0.24` (was `>=0.18,<0.19`). What that changes on a host (#66):
+  - The suite file `/etc/argus/suite.env` is read only as `root:argus` mode `640`. A root-owned `0444` file, or a `640` one in another group, is no longer read.
+  - A GPU broker on plain `http://` needs its `host:port` in `ARGUS_PLAIN_HTTP_KEY_HOSTS` (suite file) before SingGuard or faces send it the broker token; otherwise use https.
+  - The host GPU lease lock file is made `0660`, not `0666`, and a lock directory every user can write to is refused unless `ARGUS_GPU_ALLOW_OPEN_LOCK_DIR=1`.
+- **`ARGUS_ADMIN_INSECURE` opens `/admin/*` on loopback only**, through argus-cortex's `admin_bearer` (ADR-0008). It must be exactly `1` (`true` and `yes` no longer count), with the listen address (uvicorn's last `--host`, else `UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` both loopback. **Upgrading:** the images listen on `0.0.0.0`, so a container that relied on the switch now answers `503`; set `ARGUS_ADMIN_TOKEN`.
+- **CI and release:** only a final `vX.Y.Z` tag moves an image's `latest`, so a release candidate no longer does. Re-running a release sets its prerelease flag from the tag. The image build job's token is read-only and isn't left in the checkout, and CI's reusable workflow is argus-ci v1.4.0 (was v1.0.0).
 - **Python 3.13 in every image; 3.12 is the floor** (`requires-python = ">=3.12"`, was `>=3.11`). The eight images build `FROM python:3.13-slim` (was 3.12), CI tests 3.12 and 3.13 (was 3.11 and 3.12), and ruff targets `py312`. Every image's pinned requirements resolve to binary wheels on 3.13, unchanged; insightface is still built from source in the faces image.
-- **argus-cortex 0.22.0**: the GPU images pin `argus-cortex[remote,gpu,yaml]==0.22.0` and the `server` and `dev` extras `>=0.22.0,<0.23` (were 0.20). Retina's admin routes keep their own check (ADR-0008), so cortex 0.22 dropping `ARGUS_ADMIN_OPEN` changes nothing here: retina reads only `ARGUS_ADMIN_INSECURE`. Cortex 0.21 refuses a world-writable GPU lock directory unless `ARGUS_GPU_ALLOW_OPEN_LOCK_DIR=1`; the `/run/argus-gpu` move below already satisfies it.
-- **argus-ci v1.3.0** (was v1.0.0): `python-ci.yml` only gained optional inputs, all off by default.
-- **argus-cortex 0.20.0** (#66): the GPU images pin `argus-cortex[remote,gpu,yaml]==0.20.0` and the `server` and `dev` extras `>=0.20.0,<0.21` (were 0.18). With it the host GPU lease lock file is made `0660` in the `root:argus` `2770` directory above, rather than `0666`, and a lock directory every user can write to logs a warning.
-  **Upgrading:** cortex 0.19 and 0.20 refuse a suite file other users can read: `/etc/argus/suite.env` must be `root:argus` mode `640` (a root-owned `0444` file, or a `640` one in another group, is no longer read). A GPU broker on plain `http://` needs its `host:port` in `ARGUS_PLAIN_HTTP_KEY_HOSTS` (suite file) before SingGuard or faces send it the broker token; otherwise use https.
 - **Keep `HF_TOKEN` out of the suite file** (#68; argus-cortex ADR-0013). Every container that mounts `/etc/argus` can read it, `faces` included, and only SingGuard's weight fetch uses it. The README now gives it to `singguard` alone through a compose override, and the `compose.yaml` comment no longer lists it among the suite settings.
 - **The GPU lock directory moves to `/run/argus-gpu`, `root:argus` mode `2770`** (#66; argus-cortex
   [#294](https://github.com/smk762/argus-cortex/issues/294), [#316](https://github.com/smk762/argus-cortex/pull/316),
@@ -37,17 +50,20 @@ section here becomes its GitHub Release notes, and the release fails before push
   `sudo systemd-tmpfiles --create /etc/tmpfiles.d/argus-gpu.conf`. If `.env` sets `ARGUS_GPU_LOCK_DIR=/tmp/argus-gpu`,
   change it to `/run/argus-gpu`. Every GPU service on the host (curator, lens, forge, retina) must switch together,
   or they lock different files and stop excluding each other.
-- **Compose no longer passes `ARGUS_ADMIN_INSECURE` through** to SingGuard or faces, so a stray value in `.env` can't open `/admin/*` with no token. Set it in a compose override file for local development. A GPU image that starts with the routes open that way now logs a warning.
+- **Compose no longer passes `ARGUS_ADMIN_INSECURE` through** to SingGuard or faces, so a stray value in `.env` can't open `/admin/*` with no token. A GPU server run outside a container with the routes open that way logs a warning at startup.
 - **SingGuard hands `HF_TOKEN` to its weight fetch** (`snapshot_download(token=...)`, from the environment or the suite file) instead of copying it into the process environment with `settings.apply`.
 - **The README says which routes are open.** A new "Network exposure" section gives each service's default bind and port. `RETINA_BIND` applies to every service except faces; `FACES_BIND` defaults to loopback. Only `/admin/*` takes a token. So a non-loopback bind needs a network boundary, the GPU images included.
 
+### Removed
+
+- The `structlog` dependency, which nothing used.
+
 ### Fixed
 
-- **The admin opt-out follows uvicorn's last `--host`**, not only `UVICORN_HOST`, and a `--host` with no usable value is taken as `0.0.0.0`. The images pass `--host 0.0.0.0`, so a repeated or empty flag or `UVICORN_HOST=127.0.0.1` cannot open `/admin/*` on a bind the server is not using.
 - **`/admin/unload` is busy while an `/infer` call holds or waits at the admission gate**, not only after that call has entered `run`.
 - **`wake()` does not retry a failed CPU load**, matching `run()`.
 - **SingGuard serialises weight fetch and verify** on the volume, so two loaders cannot observe each other's half-written download.
-- **The startup warning about the GPU lease lock names a missing directory as missing**, and stays quiet when the lease can make the directory itself.
+- **SingGuard's startup warning about the GPU lease lock names a missing directory as missing**, and stays quiet when the lease can make the directory itself.
 - **SingGuard joins each pinned weights name with `safe_join`** before it checks or unlinks the file, so a name that leaves the revision directory is refused.
 - **An upload can no longer fill memory before it is decoded.** `form_images` reads each multipart part in chunks and answers 413 past 32 file parts, 32 MiB for one part, or 128 MiB for the batch. The request body itself is capped at 129 MiB as it arrives, so text fields and spooled files are bounded too. The pixel budget (`ARGUS_RETINA_MAX_PIXELS`) is unchanged.
 - **SingGuard hashes its weight files on every load.** The verified marker records which pin was checked; a file changed after that is fetched again instead of loaded.
