@@ -116,3 +116,28 @@ def test_a_missing_pack_is_reported_without_importing_insightface(monkeypatch, t
     monkeypatch.setattr(faces, "MIVOLO", tmp_path / "missing.onnx")
     with pytest.raises(FileNotFoundError, match="InsightFace pack not found"):
         faces.load()
+
+
+def test_a_missing_lock_dir_is_fine_when_the_lease_can_make_it(tmp_path):
+    import argus_retina.faces as faces
+
+    env = {"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(tmp_path / "no" / "dir" / "argus-gpu.lock")}
+    assert faces.lock_warning(env) is None
+
+
+def test_a_missing_lock_dir_that_cant_be_made_is_reported_as_missing(tmp_path):
+    import os
+
+    import argus_retina.faces as faces
+
+    locked = tmp_path / "root-owned"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        if os.access(locked, os.W_OK):
+            pytest.skip("running as root: every directory is writable")
+        path = locked / "gone" / "argus-gpu.lock"
+        warning = faces.lock_warning({"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(path)})
+        assert warning is not None and "is missing" in warning and "isn't writable" not in warning
+    finally:
+        locked.chmod(0o755)
