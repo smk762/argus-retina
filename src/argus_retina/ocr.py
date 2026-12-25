@@ -2,32 +2,31 @@
 
 Reads the text in an image so a caller can check what a caption claims it says (argus-lens reconcile, #5). Each
 detection is one line of text, ``{"class": "text", "score", "box": [x, y, w, h], "text"}``, in reading order: top to
-bottom, then left to right within a row. Rows, not columns: two facing pages interleave line by line. ``score`` is
-the recogniser's confidence in the line. A line the model can barely read (ornate script, Fraktur) comes back with a
-low score, not a cleaned-up guess; lines under ``OCR_MIN_SCORE`` are dropped. The model reads what is printed, so a
-misspelling in the image stays misspelt.
+bottom, then left to right within a row. Rows, not columns: two facing pages interleave line by line. ``score`` is the
+recogniser's confidence in the line. A line the model can barely read (ornate script, Fraktur) comes back with a low
+score, not a cleaned-up guess; lines under ``ARGUS_RETINA_OCR_MIN_SCORE`` are dropped. The model reads what is printed,
+so a misspelling in the image stays misspelt.
 
 Chosen over docTR, EasyOCR and Florence-2 on historical and street photos (#5): it found the most of the checked
 phrases for its speed, and never wrote text that isn't there, which Florence-2 did.
 
-Settings: ``OCR_DET_MODEL``, ``OCR_REC_MODEL``, ``OCR_CLS_MODEL`` (the three ONNX files, under ``/models/ocr/``),
-``OCR_MIN_SCORE`` (0.5, RapidOCR's own default). The models are Apache-2.0 (PaddleOCR), RapidOCR is Apache-2.0.
+Settings: the ``OCR_*`` ones in :mod:`argus_retina.declared` (the default score floor is RapidOCR's own). The models are
+Apache-2.0 (PaddleOCR), RapidOCR is Apache-2.0.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from statistics import median
 from typing import Any
 
+from argus_retina import declared
 from argus_retina.sidecar import Detect, Resident, configure_logging, create_app, decode_bgr
 
-MODELS = Path("/models/ocr")
-DET = Path(os.environ.get("OCR_DET_MODEL", str(MODELS / "PP-OCRv6_det_small.onnx")))
-REC = Path(os.environ.get("OCR_REC_MODEL", str(MODELS / "PP-OCRv6_rec_small.onnx")))
-CLS = Path(os.environ.get("OCR_CLS_MODEL", str(MODELS / "ch_ppocr_mobile_v2.0_cls_mobile.onnx")))
-MIN_SCORE = float(os.environ.get("OCR_MIN_SCORE", "0.5") or "0.5")
+DET = Path(declared.value(declared.OCR_DET_MODEL))
+REC = Path(declared.value(declared.OCR_REC_MODEL))
+CLS = Path(declared.value(declared.OCR_CLS_MODEL))
+MIN_SCORE = float(declared.value(declared.OCR_MIN_SCORE))
 
 
 def to_box(quad: Any) -> list[int]:

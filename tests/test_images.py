@@ -12,6 +12,7 @@ import pytest
 import yaml
 from argus_cortex.gpu_wire import load_tenant_manifest
 
+from argus_retina import declared
 from argus_retina.yolo import boxes
 
 ROOT = Path(__file__).parent.parent
@@ -226,7 +227,7 @@ def test_the_watermark_image_bakes_in_no_weights():
     # fancyfeast's YOLO11x has no stated licence: it is mounted at runtime, never redistributed (argus-cortex#88)
     text = (ROOT / "images" / "watermark" / "Dockerfile").read_text()
     assert fetched_weights(text) == []
-    assert "WATERMARK_MODEL=/models/watermark.pt" in text
+    assert declared.WATERMARK_MODEL.default == "/models/watermark.pt"  # where compose mounts it
     assert "images/watermark/weights" in dockerignore_entries()
 
 

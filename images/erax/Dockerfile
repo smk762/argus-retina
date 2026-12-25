@@ -35,9 +35,6 @@ USER retina
 ENV PYTHONUNBUFFERED=1 \
     CUDA_VISIBLE_DEVICES= \
     YOLO_CONFIG_DIR=/tmp/Ultralytics \
-    ERAX_MODEL=/models/erax_nsfw_yolo11s.pt \
-    ERAX_CONF=0.2 \
-    ERAX_IOU=0.3 \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-erax" \
       org.opencontainers.image.description="EraX-NSFW V1.0 (YOLO11s) behind argus-retina's /infer and /health" \

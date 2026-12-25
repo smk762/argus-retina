@@ -30,8 +30,6 @@ RUN SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} pip install --no-cache-dir ".[serv
 USER retina
 ENV PYTHONUNBUFFERED=1 \
     CUDA_VISIBLE_DEVICES= \
-    NUDENET_MODEL=/models/640m.onnx \
-    NUDENET_RESOLUTION=640 \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-nudenet" \
       org.opencontainers.image.description="NudeNet 640m behind argus-retina's /infer and /health" \

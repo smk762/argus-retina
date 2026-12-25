@@ -9,12 +9,11 @@ logit; ``sigmoid`` of it is the probability. Preprocessing is the paper's eval t
 centre crop 384, ImageNet mean and standard deviation. A rehost that uses CLIP's mean instead does not match these
 weights.
 
-Settings: ``SYNTHETIC_MODEL`` (default ``/models/synthetic/model.safetensors``).
+Settings: ``SYNTHETIC_MODEL`` in :mod:`argus_retina.declared`.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +22,7 @@ from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image
 
+from argus_retina import declared
 from argus_retina.sidecar import (
     NotReady,
     Resident,
@@ -49,7 +49,7 @@ STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 # Past this, the resized frame is never built whole (an extreme aspect ratio): 440 x 38,000 or so.
 MAX_RESIZED_PIXELS = 1 << 24
 
-MODEL = Path(os.environ.get("SYNTHETIC_MODEL", "/models/synthetic/model.safetensors"))
+MODEL = Path(declared.value(declared.SYNTHETIC_MODEL))
 
 
 def resized_size(width: int, height: int, short: int = RESIZE) -> tuple[int, int]:

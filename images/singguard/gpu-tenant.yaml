@@ -1,7 +1,7 @@
 # argus-iris tenant manifest for argus-retina-singguard. Validated by argus-cortex's TenantManifest
 # (gpu-tenant-schema.json) in tests/test_images.py.
 #
-# The only GPU tenant among retina's images. SingGuard-4b in 4-bit bitsandbytes (SINGGUARD_QUANT=4bit, the default);
+# The only GPU tenant among retina's images. SingGuard-4b in 4-bit bitsandbytes (ARGUS_RETINA_SINGGUARD_QUANT=4bit, the default);
 # bf16 needs about 9 GB more of headroom: raise vram_mb and model_mb if a deployment sets it. The figures are estimates
 # until the first deployment measures them (composer's Q4_K_M GGUF of the same model loads at 3934 MiB).
 tenant_version: "1.0"

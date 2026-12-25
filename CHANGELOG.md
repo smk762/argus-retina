@@ -11,6 +11,10 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ### Changed
 
+- **Settings are named `ARGUS_RETINA_<NAME>`** (argus-cortex#409, its ADR-0010) and declared in `argus_retina.declared`, from which the new `.env.example` is generated. `NUDENET_*`, `ERAX_*`, `WATERMARK_*`, `OCR_*`, `SYNTHETIC_MODEL`, `SINGGUARD_*`, `FACES_*`, `INSIGHTFACE_ROOT` and `MIVOLO_MODEL` become `ARGUS_RETINA_NUDENET_*` and so on. The old names still work and log a warning. What only compose reads (`RETINA_TAG`, `RETINA_BIND`, `FACES_BIND`, the ports, and the host paths `WATERMARK_WEIGHTS`, `INSIGHTFACE_ROOT` and `MIVOLO_MODEL`) keeps its name. Also:
+  - The images no longer set these variables themselves, so an old name set on a container isn't overridden by the image. The defaults are the same, in the code.
+  - Each one, `ARGUS_RETINA_MAX_PIXELS` included, can now also come from the suite file, and a blank value is the default. A blank model path or `FACES_PACK` used to be taken literally.
+  - **Upgrading:** this `compose.yaml` passes the new names, which images up to 0.4.0 ignore. With `RETINA_TAG` at one of those, use that release's `compose.yaml`.
 - **argus-cortex 0.23 and argus-ci v1.4.0:** the cortex pin moves to `>=0.23.0,<0.24` (the GPU images pin `0.23.0` exactly), CI's reusable workflow to argus-ci v1.4.0, and SingGuard's weight check hashes with cortex's `sha256_file` instead of a local copy.
 - **`ARGUS_ADMIN_INSECURE` opens `/admin/*` on loopback only**, through argus-cortex's `admin_bearer` (ADR-0008). It must be exactly `1` (`true` and `yes` no longer count), with `UVICORN_HOST` and `ARGUS_PUBLISHED_BIND` both loopback. **Upgrading:** the images listen on `0.0.0.0`, so a container that relied on the switch now answers `503`; set `ARGUS_ADMIN_TOKEN`.
 - **CI and release:** the image build job's token is read-only and isn't left in the checkout, and re-running a release now sets its prerelease flag from the tag.

@@ -32,10 +32,6 @@ USER retina
 ENV PYTHONUNBUFFERED=1 \
     CUDA_VISIBLE_DEVICES= \
     YOLO_CONFIG_DIR=/tmp/Ultralytics \
-    WATERMARK_MODEL=/models/watermark.pt \
-    WATERMARK_CONF=0.2 \
-    WATERMARK_IOU=0.5 \
-    WATERMARK_IMGSZ=1024 \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-watermark" \
       org.opencontainers.image.description="Watermark detector (YOLO, weights mounted at runtime) behind argus-retina's /infer and /health" \

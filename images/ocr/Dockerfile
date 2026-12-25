@@ -40,7 +40,6 @@ RUN SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} pip install --no-cache-dir ".[serv
 USER retina
 ENV PYTHONUNBUFFERED=1 \
     CUDA_VISIBLE_DEVICES= \
-    OCR_MIN_SCORE=0.5 \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-ocr" \
       org.opencontainers.image.description="RapidOCR (PP-OCRv6 small) behind argus-retina's /infer and /health: text lines with boxes and scores" \

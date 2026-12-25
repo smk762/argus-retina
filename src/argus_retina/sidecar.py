@@ -55,6 +55,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 import argus_retina
+from argus_retina import declared
 
 __all__ = [
     "Busy",
@@ -77,7 +78,8 @@ Device = Literal["cpu", "gpu"]
 # A GPU lease from argus-cortex's coordinator (argus-iris's broker, a host lock, or nothing), held for a block of work.
 Lease = Callable[[], AbstractContextManager[Any]]
 
-# The source commit, for /health (AGPL section 13). The image's Dockerfile sets it from the build.
+# The source commit, for /health (AGPL section 13). The image's Dockerfile sets it from the build. Read from the
+# environment only, not declared as a setting: it describes this one image, so a suite file must not name it.
 COMMIT_ENV = "ARGUS_RETINA_COMMIT"
 # ServiceHealth's ``service``: the package, the same for every image. The image is ``peer`` (and ``detector``).
 SERVICE = "argus-retina"
@@ -87,10 +89,9 @@ SERVICE = "argus-retina"
 # could OOM the server. OpenCV checks the header against OPENCV_IO_MAX_IMAGE_PIXELS before it allocates, but reads
 # it when cv2 is imported, so it is set here: every image module imports this one before anything imports cv2.
 # decode_bgr checks the decoded size too, so the budget holds (if not the allocation) should cv2 come first.
-MAX_PIXELS_ENV = "ARGUS_RETINA_MAX_PIXELS"
-MAX_PIXELS = int(os.environ.get(MAX_PIXELS_ENV, "") or 2**27)
+MAX_PIXELS = int(declared.value(declared.MAX_PIXELS))
 if not 0 < MAX_PIXELS < 2**64:  # OpenCV parses it as a size_t and aborts the process at import on anything else
-    raise ValueError(f"{MAX_PIXELS_ENV} must be a positive pixel count, not {MAX_PIXELS}")
+    raise ValueError(f"{declared.MAX_PIXELS.name} must be a positive pixel count, not {MAX_PIXELS}")
 os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(MAX_PIXELS)
 
 # The upload itself, before decode: one part, and the batch, so a client cannot fill memory with file bodies.
@@ -726,6 +727,7 @@ def listen_host() -> str:
         i += 1
     if host is not None:
         return host
+    # uvicorn's own variable, read where uvicorn reads it: a value only the suite file holds would not be its address.
     return os.environ.get("UVICORN_HOST", "0.0.0.0")
 
 
@@ -734,10 +736,9 @@ def warn_if_admin_open(log: logging.Logger) -> bool:
 
     The opt-out is still read on every request; this only makes it visible in the log.
     """
-    from argus_cortex import settings  # noqa: PLC0415 - CPU images serve no admin routes
-    from argus_cortex.auth import admin_insecure_refusal  # noqa: PLC0415
+    from argus_cortex.auth import admin_insecure_refusal  # noqa: PLC0415 - CPU images serve no admin routes
 
-    if (settings.get("ARGUS_ADMIN_TOKEN") or "").strip() or admin_insecure_refusal(listen_host()) is not None:
+    if declared.ADMIN_TOKEN.get() or admin_insecure_refusal(listen_host()) is not None:
         return False
     log.warning(
         "ARGUS_ADMIN_INSECURE=1 and ARGUS_ADMIN_TOKEN is not set: /admin/unload and /admin/wake answer anyone who "
@@ -757,7 +758,7 @@ def add_admin_routes(app: FastAPI, resident: Resident) -> None:
 
     # The suite's rule (argus_cortex.auth): a set token is required, and without one the routes are closed (503) unless
     # the development opt-out holds, on loopback only. Read on every request, so a change needs no restart.
-    admin = [Depends(admin_bearer("ARGUS_ADMIN_TOKEN", listen_host=listen_host))]
+    admin = [Depends(admin_bearer(declared.ADMIN_TOKEN, listen_host=listen_host))]
 
     def act(action: Callable[[], bool | None]) -> Callable[[], Any]:
         async def route() -> Any:
