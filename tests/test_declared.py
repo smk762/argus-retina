@@ -1,0 +1,217 @@
+"""Retina's declared settings: every old name still reaches the server that reads it, in code, images and compose."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from argus_retina import declared
+from argus_retina.declared import SETTINGS
+
+ROOT = Path(__file__).parent.parent
+RENAMED = [s for s in SETTINGS if s.aliases]
+NAMES = {name for s in SETTINGS for name in (s.name, *s.aliases)}
+
+# module, its attributes, the environment (without the ARGUS_RETINA_ prefix), and what the attributes become.
+READS = [
+    ("nudenet", {"NUDENET_MODEL": "/x/n.onnx", "NUDENET_RESOLUTION": "320"}, {"MODEL": "/x/n.onnx", "RESOLUTION": 320}),
+    (
+        "erax",
+        {"ERAX_MODEL": "/x/e.pt", "ERAX_CONF": "0.4", "ERAX_IOU": "0.6"},
+        {"MODEL": "/x/e.pt", "CONF": 0.4, "IOU": 0.6},
+    ),
+    (
+        "watermark",
+        {"WATERMARK_MODEL": "/x/w.pt", "WATERMARK_CONF": "0.1", "WATERMARK_IOU": "0.7", "WATERMARK_IMGSZ": "640"},
+        {"MODEL": "/x/w.pt", "CONF": 0.1, "IOU": 0.7, "IMGSZ": 640},
+    ),
+    (
+        "ocr",
+        {"OCR_DET_MODEL": "/x/d", "OCR_REC_MODEL": "/x/r", "OCR_CLS_MODEL": "/x/c", "OCR_MIN_SCORE": "0.3"},
+        {"DET": "/x/d", "REC": "/x/r", "CLS": "/x/c", "MIN_SCORE": 0.3},
+    ),
+    ("synthetic", {"SYNTHETIC_MODEL": "/x/s"}, {"MODEL": "/x/s"}),
+    (
+        "singguard",
+        {
+            "SINGGUARD_DIR": "/x/sg",
+            "SINGGUARD_QUANT": "bf16",
+            "SINGGUARD_MAX_NEW_TOKENS": "99",
+            "SINGGUARD_MAX_NEW_TOKENS_FAST": "9",
+            "SINGGUARD_FORCE_THINKING": "cascade",
+        },
+        {
+            "DIR": "/x/sg",
+            "QUANT": "bf16",
+            "MAX_NEW": {"fast": 9, "fast-slow": 99, "slow": 99},
+            "FORCE_THINKING": "cascade",
+        },
+    ),
+    (
+        "faces",
+        {
+            "INSIGHTFACE_ROOT": "/x/if",
+            "FACES_PACK": "antelopev2",
+            "MIVOLO_MODEL": "/x/m",
+            "FACES_DET_THRESH": "0.7",
+            "FACES_GPU_MEM_LIMIT_MB": "2048",
+        },
+        {"ROOT": "/x/if", "PACK": "antelopev2", "MIVOLO": "/x/m", "DET_THRESH": 0.7, "GPU_MEM_LIMIT_MB": 2048},
+    ),
+]
+DEFAULTS = {
+    "nudenet": {"MODEL": "/models/640m.onnx", "RESOLUTION": 640},
+    "erax": {"MODEL": "/models/erax_nsfw_yolo11s.pt", "CONF": 0.2, "IOU": 0.3},
+    "watermark": {"MODEL": "/models/watermark.pt", "CONF": 0.2, "IOU": 0.5, "IMGSZ": 1024},
+    "ocr": {
+        "DET": "/models/ocr/PP-OCRv6_det_small.onnx",
+        "REC": "/models/ocr/PP-OCRv6_rec_small.onnx",
+        "CLS": "/models/ocr/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+        "MIN_SCORE": 0.5,
+    },
+    "synthetic": {"MODEL": "/models/synthetic/model.safetensors"},
+    "singguard": {
+        "DIR": "/models/singguard",
+        "QUANT": "4bit",
+        "MAX_NEW": {"fast": 256, "fast-slow": 2048, "slow": 2048},
+        "FORCE_THINKING": None,
+    },
+    "faces": {
+        "ROOT": "/models/insightface",
+        "PACK": "buffalo_l",
+        "MIVOLO": "/models/faces/mivolo_v2_d1_384.onnx",
+        "DET_THRESH": 0.5,
+        "GPU_MEM_LIMIT_MB": 1024,
+    },
+}
+
+
+def read(module: str, attributes: list[str], env: dict[str, str]) -> dict:
+    """*attributes* of an image's module, imported in a fresh interpreter with *env* (they are read at import)."""
+    code = (
+        f"import json, argus_retina.{module} as m; print(json.dumps({{a: getattr(m, a) for a in {attributes!r}}}, "
+        "default=str))"
+    )
+    clean = {k: v for k, v in os.environ.items() if k not in NAMES}
+    out = subprocess.run([sys.executable, "-c", code], env={**clean, **env}, capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+def test_the_cases_cover_every_renamed_setting():
+    assert {name for _, env, _ in READS for name in env} == {s.aliases[0] for s in RENAMED}
+
+
+@pytest.mark.parametrize("prefix", ["", "ARGUS_RETINA_"], ids=["old-name", "new-name"])
+@pytest.mark.parametrize(("module", "env", "want"), READS, ids=[r[0] for r in READS])
+def test_each_server_reads_its_settings_under_both_names(module, env, want, prefix):
+    assert read(module, list(want), {prefix + name: value for name, value in env.items()}) == want
+
+
+@pytest.mark.parametrize("module", DEFAULTS)
+def test_blank_settings_are_the_defaults(module):
+    """Compose passes a blank for what .env leaves out."""
+    env = next(env for name, env, _ in READS if name == module)
+    blank = {prefix + name: "" for name in env for prefix in ("", "ARGUS_RETINA_")}
+    assert read(module, list(DEFAULTS[module]), blank) == DEFAULTS[module]
+
+
+def _env_keys(dockerfile_text: str) -> set[str]:
+    """Every key declared by ENV instructions, in both ``ENV K=V ...`` and legacy ``ENV K V`` forms."""
+    text = re.sub(r"\\[ \t]*\n", " ", dockerfile_text)
+    keys: set[str] = set()
+    for line in text.splitlines():
+        match = re.match(r"^\s*ENV\s+(.*)$", line, re.IGNORECASE)
+        if not match:
+            continue
+        rest = match.group(1).strip()
+        if not rest:
+            continue
+        eq_keys = re.findall(r"(?:^|\s)([A-Z][A-Z0-9_]*)=", rest)
+        if eq_keys:
+            keys.update(eq_keys)
+        else:
+            # Legacy form: ENV KEY value (single key, value is the rest of the line).
+            legacy = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\b", rest)
+            if legacy:
+                keys.add(legacy.group(1))
+    return keys
+
+
+@pytest.mark.parametrize("dockerfile", sorted(ROOT.glob("images/*/Dockerfile")), ids=lambda p: p.parent.name)
+def test_no_image_sets_a_declared_setting(dockerfile):
+    """Set in the image, the new name would beat a deployment that still sets the old one."""
+    keys = _env_keys(dockerfile.read_text())
+    assert "ARGUS_RETINA_COMMIT" in keys  # the ENV lines were found
+    assert NAMES.isdisjoint(keys)
+
+
+def test_env_keys_sees_legacy_space_separated_env():
+    keys = _env_keys("ENV FOO bar baz\nENV A=1 \\\n  B=2\n")
+    assert keys == {"FOO", "A", "B"}
+
+
+def _check_compose_environment(compose: dict) -> dict[str, str]:
+    """Check every service's environment individually so one service cannot mask another's bad entry."""
+    old = {s.name: s.aliases[0] for s in RENAMED}
+    ours: dict[str, str] = {}
+    for service_name, service in compose["services"].items():
+        env = dict(entry.split("=", 1) for entry in service["environment"])
+        bad_old = set(old.values()) & set(env)
+        assert not bad_old, f"{service_name} passes retired setting(s): {sorted(bad_old)}"
+        for name, value in env.items():
+            if name in old:
+                expected = f"${{{name}:-${{{old[name]}:-}}}}"
+                assert value == expected, f"{service_name} sets {name}={value!r}, expected {expected!r}"
+                ours[name] = value
+    return ours
+
+
+def test_compose_falls_back_to_the_old_name_and_sets_no_default():
+    """A default here would beat an old name set in an override file, as one in the image would."""
+    ours = _check_compose_environment(yaml.safe_load((ROOT / "compose.yaml").read_text()))
+    assert ours
+
+
+def test_compose_check_catches_a_bad_value_even_when_a_later_service_is_valid():
+    sample = RENAMED[0]
+    compose = {
+        "services": {
+            "first": {"environment": [f"{sample.name}=literal-default"]},
+            "second": {"environment": [f"{sample.name}=${{{sample.name}:-${{{sample.aliases[0]}:-}}}}"]},
+        }
+    }
+    with pytest.raises(AssertionError, match="first"):
+        _check_compose_environment(compose)
+
+
+def test_a_setting_without_a_default_is_not_read_as_text(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    with pytest.raises(LookupError, match="HF_TOKEN"):
+        declared.value(declared.HF_TOKEN)
+
+
+def test_composes_host_paths_in_the_suite_file_are_not_the_containers(tmp_path):
+    """INSIGHTFACE_ROOT and MIVOLO_MODEL are what compose mounts from the host. Faces reads the suite file too."""
+    suite = tmp_path / "suite.env"
+    suite.write_text("INSIGHTFACE_ROOT=/srv/host/insightface\nMIVOLO_MODEL=/srv/host/mivolo.onnx\n")
+    suite.chmod(0o600)
+    paths = {name: DEFAULTS["faces"][name] for name in ("ROOT", "MIVOLO")}
+    assert read("faces", list(paths), {"ARGUS_ENV_FILE": str(suite)}) == paths
+    suite.write_text("INSIGHTFACE_ROOT=/srv/host/insightface\nARGUS_RETINA_INSIGHTFACE_ROOT=/in/container\n")
+    assert read("faces", ["ROOT"], {"ARGUS_ENV_FILE": str(suite)}) == {"ROOT": "/in/container"}
+
+
+def test_compose_passes_the_lock_and_plain_http_switches_to_both_gpu_servers():
+    """Set in .env, as the README says, they do nothing unless compose hands them on."""
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    for service in ("singguard", "faces"):
+        env = services[service]["environment"]
+        for name in ("ARGUS_GPU_ALLOW_OPEN_LOCK_DIR", "ARGUS_PLAIN_HTTP_KEY_HOSTS"):
+            assert f"{name}=${{{name}:-}}" in env

@@ -9,12 +9,11 @@ logit; ``sigmoid`` of it is the probability. Preprocessing is the paper's eval t
 centre crop 384, ImageNet mean and standard deviation. A rehost that uses CLIP's mean instead does not match these
 weights.
 
-Settings: ``SYNTHETIC_MODEL`` (default ``/models/synthetic/model.safetensors``).
+Settings: ``SYNTHETIC_MODEL`` in :mod:`argus_retina.declared`.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +22,7 @@ from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image
 
+from argus_retina import declared
 from argus_retina.sidecar import (
     NotReady,
     Resident,
@@ -31,6 +31,7 @@ from argus_retina.sidecar import (
     create_app,
     decode_bgr,
     form_images,
+    upload_form,
 )
 
 SCHEMA = "argus-retina.synthetic/v1"
@@ -48,7 +49,7 @@ STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 # Past this, the resized frame is never built whole (an extreme aspect ratio): 440 x 38,000 or so.
 MAX_RESIZED_PIXELS = 1 << 24
 
-MODEL = Path(os.environ.get("SYNTHETIC_MODEL", "/models/synthetic/model.safetensors"))
+MODEL = Path(declared.value(declared.SYNTHETIC_MODEL))
 
 
 def resized_size(width: int, height: int, short: int = RESIZE) -> tuple[int, int]:
@@ -130,7 +131,7 @@ app = create_app(resident, infer=False)
 async def synthetic_route(request: Request) -> dict[str, Any]:
     if not resident.accepting:
         raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
-    async with request.form() as form:
+    async with upload_form(request) as form:
         images = await form_images(form)
     if not images:
         raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")

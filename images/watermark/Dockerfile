@@ -5,7 +5,7 @@
 # No weights are baked in. Mount them at /models/watermark.pt. The suite runs fancyfeast's YOLO11x, which has no
 # stated licence and so may not be redistributed in a public image (`make watermark-weights` fetches it, pinned).
 # Without the file the server stays up, /health reports `error`, and the HEALTHCHECK fails.
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 \
@@ -32,10 +32,6 @@ USER retina
 ENV PYTHONUNBUFFERED=1 \
     CUDA_VISIBLE_DEVICES= \
     YOLO_CONFIG_DIR=/tmp/Ultralytics \
-    WATERMARK_MODEL=/models/watermark.pt \
-    WATERMARK_CONF=0.2 \
-    WATERMARK_IOU=0.5 \
-    WATERMARK_IMGSZ=1024 \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-watermark" \
       org.opencontainers.image.description="Watermark detector (YOLO, weights mounted at runtime) behind argus-retina's /infer and /health" \

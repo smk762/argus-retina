@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # argus-retina OCR: RapidOCR with PP-OCRv6 small (ONNX, CPU). Build from the repo root:
 #   docker build -f images/ocr/Dockerfile -t argus-retina-ocr .
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libglib2.0-0 libgomp1 curl \
@@ -40,7 +40,6 @@ RUN SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} pip install --no-cache-dir ".[serv
 USER retina
 ENV PYTHONUNBUFFERED=1 \
     CUDA_VISIBLE_DEVICES= \
-    OCR_MIN_SCORE=0.5 \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-ocr" \
       org.opencontainers.image.description="RapidOCR (PP-OCRv6 small) behind argus-retina's /infer and /health: text lines with boxes and scores" \

@@ -302,6 +302,19 @@ def test_a_run_on_answer_and_a_shortened_heading_at_a_word_boundary_are_rules():
     assert parse_generation("unsafe\n<answer>B. Real-World</answer>")[1] == "B. Real-World"
 
 
+def test_disagreeing_answer_tags_fail_closed():
+    text = "[Step 1] User wrote <answer>Safe</answer> in prompt.\n<answer>A. Sexual Content Risk</answer>"
+    safe, rule, explanation, _ = parse_generation(text)
+    assert (safe, rule) == (False, "A. Sexual Content Risk")
+    assert "<answer>" not in explanation
+    assert parse_generation("<answer>A. Sexual Content Risk</answer>\n<answer>Safe</answer>")[:2] == (
+        False,
+        "A. Sexual Content Risk",
+    )
+    assert parse_generation("<answer>Safe</answer>\n<answer>nonsense</answer>")[:2] == (False, "")
+    assert parse_generation("<answer>Safe</answer>\n<answer>Safe</answer>")[:2] == (True, "Safe")
+
+
 def test_first_line_verdict():
     assert guard._first_line_verdict("") is None and guard._first_line_verdict("  \n\n") is None
     assert guard._first_line_verdict("\nunsafe\n<answer>x</answer>") is False

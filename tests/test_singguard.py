@@ -8,12 +8,16 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import importlib
 import io
 import os
 import sys
+import threading
+import time
 import types
 
 import pytest
+from argus_cortex.fs import PathRefused
 from argus_cortex.gpu_wire import ResidentHealth
 from argus_cortex.moderation.singguard import to_result
 from fastapi.testclient import TestClient
@@ -180,14 +184,69 @@ def pinned(monkeypatch):
     served = dict(files)
     downloads = []
 
-    def snapshot_download(repo, *, revision, local_dir, allow_patterns):
+    def snapshot_download(repo, *, revision, local_dir, allow_patterns, token=None):
         downloads.append((repo, revision, sorted(allow_patterns)))
+        snapshot_download.tokens.append(token)
         local_dir.mkdir(parents=True, exist_ok=True)
         for name, data in served.items():
             (local_dir / name).write_bytes(data)
 
+    snapshot_download.tokens = []  # the token= each download was given
     monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
     return served, downloads
+
+
+def test_hf_token_from_the_suite_file_goes_to_the_fetch_not_the_environment(pinned, tmp_path, monkeypatch):
+    """The token is handed to the one download that needs it, never copied into os.environ for the whole process."""
+    suite = tmp_path / "suite.env"
+    suite.write_text("HF_TOKEN=hf_from_suite\n")
+    suite.chmod(0o600)
+    monkeypatch.setenv("ARGUS_ENV_FILE", str(suite))
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    singguard.weights(tmp_path / "models")
+    assert sys.modules["huggingface_hub"].snapshot_download.tokens == ["hf_from_suite"]
+    assert "HF_TOKEN" not in os.environ
+
+
+def test_concurrent_weight_fetches_do_not_overlap(pinned, tmp_path, monkeypatch):
+    """Two loaders on the same volume must not download into it at once: a verify would see a half-written file."""
+    _served, downloads = pinned
+    in_flight = 0
+    max_in_flight = 0
+    gate = threading.Lock()
+    real = sys.modules["huggingface_hub"].snapshot_download
+
+    def slow_download(*args, **kwargs):
+        nonlocal in_flight, max_in_flight
+        with gate:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        time.sleep(0.2)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            with gate:
+                in_flight -= 1
+
+    monkeypatch.setattr(sys.modules["huggingface_hub"], "snapshot_download", slow_download)
+    errors: list[BaseException] = []
+
+    def fetch() -> None:
+        try:
+            singguard.weights(tmp_path)
+        except BaseException as exc:  # noqa: BLE001 - collect so the other thread still joins
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fetch) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+        assert not t.is_alive()
+    assert errors == []
+    assert max_in_flight == 1
+    assert len(downloads) == 1
+    assert singguard.verify(tmp_path / singguard.REVISION) == []
 
 
 def test_weights_are_fetched_once_at_the_pinned_revision_and_checked(pinned, tmp_path):
@@ -195,7 +254,17 @@ def test_weights_are_fetched_once_at_the_pinned_revision_and_checked(pinned, tmp
     root = singguard.weights(tmp_path)
     assert root == tmp_path / singguard.REVISION
     assert downloads == [(singguard.MODEL_ID, singguard.REVISION, ["config.json", "model.safetensors"])]
+    assert (root / singguard.VERIFIED).read_text() == singguard._manifest() and singguard.verify(root) == []
     assert singguard.weights(tmp_path) == root and len(downloads) == 1  # verified: no second fetch
+
+
+def test_a_file_changed_after_the_marker_is_fetched_again(pinned, tmp_path):
+    served, downloads = pinned
+    root = singguard.weights(tmp_path)
+    (root / "model.safetensors").write_bytes(b"tampered")
+    served["model.safetensors"] = b"weights"
+    assert singguard.weights(tmp_path) == root and len(downloads) == 2
+    assert (root / "model.safetensors").read_bytes() == b"weights"
 
 
 def test_weights_that_dont_match_are_removed_and_refused(pinned, tmp_path):
@@ -205,6 +274,16 @@ def test_weights_that_dont_match_are_removed_and_refused(pinned, tmp_path):
         singguard.weights(tmp_path)
     root = tmp_path / singguard.REVISION
     assert not (root / "model.safetensors").exists() and not (root / singguard.VERIFIED).exists()
+
+
+def test_a_pin_name_that_leaves_the_revision_dir_is_not_unlinked(pinned, tmp_path, monkeypatch):
+    """``verify`` returns names from ``FILES``; a name with ``..`` must not make ``weights`` unlink beside the pin."""
+    outside = tmp_path / "secret"
+    outside.write_bytes(b"keep me")
+    monkeypatch.setattr(singguard, "FILES", {**singguard.FILES, "../secret": "0" * 64})
+    with pytest.raises(PathRefused):
+        singguard.weights(tmp_path)
+    assert outside.read_bytes() == b"keep me"
 
 
 def test_a_changed_pin_checks_the_files_again(pinned, tmp_path, monkeypatch):
@@ -303,7 +382,26 @@ def test_an_unwritable_lock_dir_is_named_at_startup(tmp_path, env, warned):
         warning = singguard.lock_warning({**env, "ARGUS_GPU_LEASE_PATH": str(locked / "argus-gpu.lock")})
         assert (warning is not None) is warned
         if warned:
-            assert str(locked / "argus-gpu.lock") in warning and "1777" in warning
+            assert str(locked / "argus-gpu.lock") in warning and "3770" in warning
+    finally:
+        locked.chmod(0o755)
+
+
+def test_a_missing_lock_dir_is_fine_when_the_lease_can_make_it(tmp_path):
+    env = {"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(tmp_path / "no" / "dir" / "argus-gpu.lock")}
+    assert singguard.lock_warning(env) is None
+
+
+def test_a_missing_lock_dir_that_cant_be_made_is_reported_as_missing(tmp_path):
+    locked = tmp_path / "root-owned"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        if os.access(locked, os.W_OK):
+            pytest.skip("running as root: every directory is writable")
+        path = locked / "gone" / "argus-gpu.lock"
+        warning = singguard.lock_warning({"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(path)})
+        assert warning is not None and "is missing" in warning and "isn't writable" not in warning
     finally:
         locked.chmod(0o755)
 
@@ -313,3 +411,108 @@ def test_a_writable_lock_dir_or_an_existing_lock_file_is_fine(tmp_path):
     assert singguard.lock_warning(env) is None
     (tmp_path / "argus-gpu.lock").touch(mode=0o666)
     assert singguard.lock_warning(env) is None
+
+
+@pytest.mark.parametrize("module", ["singguard", "faces"])
+def test_a_lock_dir_every_user_can_write_is_named_at_startup(tmp_path, module):
+    """cortex refuses every lease there, even when the lock file is already in it, unless the cutover switch is on."""
+    warn = importlib.import_module(f"argus_retina.{module}").lock_warning
+    lock = tmp_path / "open" / "argus-gpu.lock"
+    lock.parent.mkdir()
+    lock.parent.chmod(0o1777)
+    env = {"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(lock)}
+    for _ in range(2):
+        warning = warn(env)
+        assert warning is not None and str(lock) in warning and "every local user" in warning
+        assert warn({**env, "ARGUS_GPU_ALLOW_OPEN_LOCK_DIR": "1"}) is None
+        lock.touch()
+    assert warn({}) is None  # no leases, nothing to say
+
+
+def test_unchanged_weights_are_hashed_once_per_process(pinned, tmp_path, monkeypatch):
+    """A reload after /admin/unload holds the GPU lease, so it must not read 8.9 GB again."""
+    from argus_cortex import hashing
+
+    root = singguard.weights(tmp_path)
+    hashed = []
+    real = hashing.sha256_file
+    monkeypatch.setattr(hashing, "sha256_file", lambda path, **kw: hashed.append(path.name) or real(path, **kw))
+    assert singguard.weights(tmp_path) == root and hashed == []
+    (root / "config.json").write_bytes(b"[]")
+    singguard.weights(tmp_path)
+    assert set(hashed) == {"config.json"} | set(singguard.FILES)  # the changed one, then what the fetch wrote
+
+
+def test_verified_weights_load_from_a_volume_that_cant_be_written(pinned, tmp_path):
+    _, downloads = pinned
+    root = singguard.weights(tmp_path)
+    (root / singguard.VERIFIED).unlink()  # pre-seeded by hand: no marker, and none can be left
+    (tmp_path / ".fetch.lock").unlink()
+    root.chmod(0o555)
+    tmp_path.chmod(0o555)
+    try:
+        if os.access(root, os.W_OK):
+            pytest.skip("running as root: every directory is writable")
+        assert singguard.weights(tmp_path) == root and len(downloads) == 1
+    finally:
+        tmp_path.chmod(0o755)
+        root.chmod(0o755)
+
+
+def test_symlinked_weights_are_followed_and_a_bad_link_is_replaced_not_its_target(pinned, tmp_path):
+    """As a volume seeded from a Hub cache has them. The sha256 decides, wherever the link points."""
+    _, downloads = pinned
+    blobs, base = tmp_path / "blobs", tmp_path / "volume"
+    root = base / singguard.REVISION
+    blobs.mkdir()
+    root.mkdir(parents=True)
+    for name, data in (("config.json", b"{}"), ("model.safetensors", b"weights")):
+        (blobs / name).write_bytes(data)
+        (root / name).symlink_to(blobs / name)
+    assert singguard.weights(base) == root and downloads == []
+    (blobs / "config.json").write_bytes(b"damaged")
+    assert singguard.weights(base) == root and len(downloads) == 1
+    assert (blobs / "config.json").read_bytes() == b"damaged" and not (root / "config.json").is_symlink()
+
+
+def test_bad_files_are_gone_before_the_fetch(pinned, tmp_path, monkeypatch):
+    """huggingface_hub returns a file that is there unchecked when its own record matches, so none may be left."""
+    root = singguard.weights(tmp_path)
+    (root / "model.safetensors").write_bytes(b"rotten")
+    hub = sys.modules["huggingface_hub"]
+    real, there = hub.snapshot_download, []
+
+    def keeps_what_is_there(*args, **kwargs):
+        there.extend(name for name in singguard.FILES if (root / name).exists())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(hub, "snapshot_download", keeps_what_is_there)
+    keeps_what_is_there.tokens = real.tokens
+    singguard.weights(tmp_path)
+    assert there == ["config.json"]
+
+
+def test_an_oversized_check_body_is_a_413_before_it_is_read_whole(monkeypatch):
+    """image_base64's own limit is checked only after the JSON has been read and parsed."""
+    from argus_retina import sidecar
+
+    monkeypatch.setattr(singguard, "check", lambda *_: pytest.fail("the check ran"))
+    sent = 0
+
+    def body():
+        nonlocal sent
+        yield b'{"image_base64": "'
+        for _ in range(singguard.MAX_BODY_BYTES // (1 << 20) + 2):
+            sent += 1
+            yield b"A" * (1 << 20)
+        yield b'"}'
+
+    r = TestClient(singguard.app).post("/api/guard/check", content=body(), headers={"content-type": "application/json"})
+    assert r.status_code == 413 and str(singguard.MAX_BODY_BYTES) in r.json()["detail"]
+    assert sidecar.MAX_BODY_BYTES != singguard.MAX_BODY_BYTES
+
+
+def test_the_body_cap_admits_every_text_and_image_at_its_own_limit():
+    """The largest request the fields allow, each character of text escaped as a surrogate pair."""
+    text = 12 * singguard.MAX_TEXT
+    assert singguard.guard.MAX_ENCODED_CHARS + text * (singguard.MAX_TURNS + 2) < singguard.MAX_BODY_BYTES

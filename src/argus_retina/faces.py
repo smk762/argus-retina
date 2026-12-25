@@ -4,20 +4,21 @@
 embedding, the detector keypoints and head pose, and MiVOLO's age and gender. Clustering, the under-18 rule and which
 reading wins stay with the caller (curator). Thresholds do too: this only senses.
 
-The weights are not in the image. InsightFace's ``buffalo_l`` pack has no licence that allows redistributing it, so
-it is mounted at ``INSIGHTFACE_ROOT`` (``/models/insightface/models/buffalo_l``). MiVOLO v2 is Apache-2.0; its ONNX
-is produced by ``argus-curator mivolo-convert`` and mounted at ``MIVOLO_MODEL``. Neither file is fetched.
+The weights are not in the image. InsightFace's ``buffalo_l`` pack has no licence that allows redistributing it, so it
+is mounted at ``ARGUS_RETINA_INSIGHTFACE_ROOT`` (``/models/insightface/models/buffalo_l``). MiVOLO v2 is Apache-2.0; its
+ONNX is produced by ``argus-curator mivolo-convert`` and mounted at ``ARGUS_RETINA_MIVOLO_MODEL``. Neither file is
+fetched.
 
-Measured on a 3090 with the arena cap (curator, argus-curator#189): about 900 MB once loaded and 1,470 MB at peak.
-The CUDA arena grows only by what an allocation asks, up to ``FACES_GPU_MEM_LIMIT_MB`` per session, and ONNX Runtime
-does not hand it back on unload: argus-iris should stop the container to free the card.
+Measured on a 3090 with the arena cap (curator, argus-curator#189): about 900 MB once loaded and 1,470 MB at peak. The
+CUDA arena grows only by what an allocation asks, up to ``ARGUS_RETINA_FACES_GPU_MEM_LIMIT_MB`` per session, and ONNX
+Runtime does not hand it back on unload: argus-iris should stop the container to free the card.
 """
 
 from __future__ import annotations
 
 import gc
-import os
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -26,14 +27,17 @@ from argus_cortex import settings
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
+from argus_retina import declared
 from argus_retina.sidecar import (
     NotReady,
     Resident,
     UnreadableImage,
     configure_logging,
     create_app,
-    decode_bgr,
+    decode_all,
     form_images,
+    lock_warning,
+    upload_form,
 )
 
 SCHEMA = "argus-retina.faces/v1"
@@ -53,11 +57,11 @@ MODEL_MB = 1000
 _RIGHT_EYE = (36, 37, 38, 39, 40, 41)
 _LEFT_EYE = (42, 43, 44, 45, 46, 47)
 
-ROOT = Path(os.environ.get("INSIGHTFACE_ROOT", "/models/insightface"))
-PACK = os.environ.get("FACES_PACK", "buffalo_l")
-MIVOLO = Path(os.environ.get("MIVOLO_MODEL", "/models/faces/mivolo_v2_d1_384.onnx"))
-DET_THRESH = float(os.environ.get("FACES_DET_THRESH", "0.5") or "0.5")
-GPU_MEM_LIMIT_MB = int(os.environ.get("FACES_GPU_MEM_LIMIT_MB", "") or 1024)
+ROOT = Path(declared.container_path(declared.INSIGHTFACE_ROOT))
+PACK = declared.value(declared.FACES_PACK)
+MIVOLO = Path(declared.container_path(declared.MIVOLO_MODEL))
+DET_THRESH = float(declared.value(declared.FACES_DET_THRESH))
+GPU_MEM_LIMIT_MB = int(declared.value(declared.FACES_GPU_MEM_LIMIT_MB))
 
 
 def pack_dir() -> Path:
@@ -243,7 +247,7 @@ def apply_mivolo(records: list[dict[str, Any]], output: Any, idx: list[int]) -> 
         records[i]["age_years"] = years
 
 
-def detect(models: Any, frames: list[np.ndarray]) -> list[list[dict[str, Any]]]:
+def detect(models: Any, frames: Iterable[np.ndarray]) -> list[list[dict[str, Any]]]:
     """Faces for each decoded frame, in order. ``models`` is the ``(insightface app, mivolo session)`` pair ``load``
     built."""
     app, session = models
@@ -317,34 +321,6 @@ def release() -> None:
     gc.collect()
 
 
-def lock_warning(env: Any = os.environ) -> str | None:
-    """Why the GPU lease's lock-file fallback would fail here, or None. Same constraint as SingGuard (#20)."""
-    # cortex's choice: ARGUS_GPU_COORDINATOR, else the broker when ARGUS_GPU_BROKER_URL is set.
-    url = env.get("ARGUS_GPU_BROKER_URL", "").strip()
-    coordinator = env.get("ARGUS_GPU_COORDINATOR", "").strip().lower() or ("broker" if url else "none")
-    fallback = env.get("ARGUS_GPU_BROKER_FALLBACK", "lease").strip().lower() or "lease"
-    if coordinator != "lease" and not (coordinator == "broker" and fallback == "lease"):
-        return None
-    path = env.get("ARGUS_GPU_LEASE_PATH", "").strip()
-    if not path:
-        from argus_cortex.gpu import default_lock_path  # noqa: PLC0415 - in the faces image
-
-        path = default_lock_path()
-    lock = Path(path)
-    if lock.exists():
-        if os.access(lock, os.R_OK | os.W_OK):
-            return None
-        problem = "can't be opened"
-    elif os.access(lock.parent, os.W_OK | os.X_OK):
-        return None
-    else:
-        problem = "can't be created (its directory isn't writable)"
-    return (
-        f"the GPU lease lock {lock} {problem} by uid {os.getuid()}, so a lease that falls back to it will be refused: "
-        "make the host's ARGUS_GPU_LOCK_DIR mode 1777 (see the README)"
-    )
-
-
 resident = Resident(
     "Faces",
     load,
@@ -369,13 +345,15 @@ app = create_app(resident, infer=False, coordinator=coordinator)
 async def faces_route(request: Request) -> dict[str, Any]:
     if not resident.accepting:
         raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
-    async with request.form() as form:
+    async with upload_form(request) as form:
         images = await form_images(form)
     if not images:
         raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")
+    # One request at a time from here on, so only one holds decoded frames. /admin/unload counts those waiting as busy.
+    await resident.admission.acquire()
     try:
         # Decode before the GPU lease: an unreadable part is a 422 without taking a lease or loading the model.
-        frames = await run_in_threadpool(lambda: [decode_bgr(data) for data in images])
+        frames = await run_in_threadpool(decode_all, images)
         found = await run_in_threadpool(resident.run, lambda models: detect(models, frames))
     except UnreadableImage as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -384,6 +362,8 @@ async def faces_route(request: Request) -> dict[str, Any]:
     except Exception as exc:
         resident.log.exception("faces detect failed")
         raise HTTPException(status_code=500, detail="Faces detect failed") from exc
+    finally:
+        resident.admission.release()
     return {"schema": SCHEMA, "faces": found, "success": True}
 
 

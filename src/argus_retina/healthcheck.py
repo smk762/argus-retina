@@ -13,6 +13,7 @@ import urllib.request
 
 
 def main() -> int:
+    # Not a declared setting: it describes this one container, so a suite file must not set it for all of them.
     port = os.environ.get("PORT", "8080")
     if not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
         return 1  # only a port number reaches the URL: its scheme and host are fixed

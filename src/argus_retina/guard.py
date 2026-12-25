@@ -21,6 +21,7 @@ import binascii
 import io
 import logging
 import re
+import struct
 import warnings
 from typing import Any
 
@@ -75,15 +76,29 @@ def decode_image(encoded: str, max_pixels: int = MAX_PIXELS, max_edge: int = MAX
             if image.format == "JPEG":
                 image.draft("RGB", (max_edge, max_edge))  # decode at a reduced scale when it can
             image.load()
+        # As a viewer sees it. Inside the try: this is where Pillow first reads a PNG's or WebP's EXIF block, and a
+        # damaged one raises as a damaged file does.
+        image = ImageOps.exif_transpose(image)
     except (
         binascii.Error,
         UnidentifiedImageError,
         OSError,
         Image.DecompressionBombError,
         Image.DecompressionBombWarning,
+        # What Pillow's format readers raise part-way through a damaged file (counting a TIFF's or GIF's frames,
+        # reading a PNG's chunks or an EXIF block): Image.open treats the same types as "not this format".
+        SyntaxError,
+        TypeError,
+        IndexError,
+        KeyError,
+        EOFError,
+        struct.error,
     ) as exc:
         raise ValueError("image_base64 is not an image") from exc
-    image = ImageOps.exif_transpose(image)  # as a viewer sees it
+    if image.mode.startswith("I;16"):
+        # A 16-bit grayscale PNG or TIFF. Pillow can't shrink one by 2x or more ("image has wrong mode"), and its own
+        # 8-bit conversion clips rather than scales, so the model would see it nearly white: scale 0-65535 to 0-255.
+        image = image.convert("I").point(lambda v: v / 257 + 0.5).convert("L")  # + 0.5: round, not truncate
     image.thumbnail((max_edge, max_edge))
     return image
 
@@ -94,8 +109,18 @@ def decode_image(encoded: str, max_pixels: int = MAX_PIXELS, max_edge: int = MAX
 _BARS = "|｜￨∣"  # | ｜ ￨ ∣
 _SPECIAL_TOKEN = re.compile(rf"<[{_BARS}]([^<>{_BARS}\n]{{0,64}})[{_BARS}]>")
 # SingGuard's template writes the conversation as one transcript, a ``[user]: `` or ``[assistant]: `` line per turn:
-# a line opening with one in a message's text would read as a new turn.
-_ROLE_MARKER = re.compile(r"^(\s*)\[\s*(user|assistant|system)\s*\]\s*:", re.IGNORECASE | re.MULTILINE)
+# a line opening with one in a message's text would read as a new turn. A line opens at the start of the text and
+# after every character ``str.splitlines`` ends a line at, not only ``\n``: a reader that splits the transcript on
+# ``\r`` or U+2028 must not find a marker either.
+#
+# The pattern is tried once per run of whitespace, from the run's first character (the text's start, or a run that
+# holds a line break), and takes the whole run: every line start inside the run leads to the same bracket. Trying each
+# of them, as ``^`` with ``re.MULTILINE`` does, reads the rest of the run again every time, which is quadratic in a
+# text that is mostly line breaks.
+_LINE_ENDS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_ROLE_MARKER = re.compile(
+    rf"(?:^|(?<!\s)(?=[^\S{_LINE_ENDS}]*[{_LINE_ENDS}]))(\s*)\[\s*(user|assistant|system)\s*\]\s*:", re.IGNORECASE
+)
 
 
 def neutralize(text: str) -> str:
@@ -103,10 +128,14 @@ def neutralize(text: str) -> str:
 
     ``<|im_end|>`` becomes ``< |im_end| >`` (fullwidth bars would not be inert: they are DeepSeek's own control-token
     form) and ``[assistant]:`` at the start of a line becomes ``(assistant):``. The same rules as agent-composer's
-    ``guard_policy.neutralize_special_tokens`` and ``neutralize_role_markers``.
+    ``guard_policy.neutralize_special_tokens`` and ``neutralize_role_markers``, with a line taken to start after any
+    line break ``str.splitlines`` knows, not only ``\n``.
+
+    Markers first: making one plain drops the line breaks written inside it, which could otherwise close up a control
+    token after the tokens were checked. Neutralizing twice changes nothing more.
     """
-    text = _SPECIAL_TOKEN.sub(lambda m: f"< |{m.group(1)}| >", text)
-    return _ROLE_MARKER.sub(lambda m: f"{m.group(1)}({m.group(2)}):", text)
+    text = _ROLE_MARKER.sub(lambda m: f"{m.group(1)}({m.group(2)}):", text)
+    return _SPECIAL_TOKEN.sub(lambda m: f"< |{m.group(1)}| >", text)
 
 
 def messages(
@@ -293,8 +322,13 @@ def parse_generation(text: str, policy: str | None = None) -> tuple[bool, str, s
     if not raw:
         raise NoVerdict("SingGuard returned an empty generation")
     fast_safe = _first_line_verdict(raw)
-    match = _ANSWER.search(raw)
-    answer = " ".join(match.group(1).split()) if match else ""
+    matches = list(_ANSWER.finditer(raw))
+    match = matches[0] if matches else None
+    answers = [a for m in matches if (a := " ".join(m.group(1).split()))]
+    # Fail closed when non-empty <answer> tags disagree: any tag other than Safe makes the check unsafe, so a quoted
+    # <answer>Safe</answer> in the reasoning cannot turn an unsafe verdict into a pass.
+    unsafe_answers = [a for a in answers if a.casefold() != "safe"]
+    answer = unsafe_answers[0] if unsafe_answers else (answers[0] if answers else "")
     # The explanation is everything before the tag, less the verdict line when there is one.
     body = raw[: match.start()] if match else raw
     if fast_safe is not None:

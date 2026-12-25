@@ -2,7 +2,9 @@
 
 ``POST /infer`` takes multipart image fields (``f1``, ``f2``, ...) and answers NudeNet's shape,
 ``{"prediction": [[{"class", "score", "box": [x, y, w, h]}, ...], ...], "success": true}``, one list per image
-in field order. ``argus_cortex.moderation`` parses it.
+in field order. ``argus_cortex.moderation`` parses it. Every multipart route answers 413 to more than
+``MAX_IMAGE_PARTS`` file parts, a part over ``MAX_PART_BYTES``, images over ``MAX_UPLOAD_BYTES`` together, or a
+request body over ``MAX_BODY_BYTES``; a JSON route caps its body with ``capped_route``.
 
 ``GET /health`` answers argus-cortex's ``ResidentHealth`` (``model_state``, ``busy``, ``idle_s``), plus what the
 image runs (``model`` and whatever else it names, e.g. ``resolution``, which ``NudeNetClient.info()`` reads), and
@@ -11,7 +13,9 @@ image runs (``model`` and whatever else it names, e.g. ``resolution``, which ``N
 ``wire``, ``checks``, ``build`` (the commit) and ``peer`` (``ARGUS_PEER``, which compose sets to the container's
 ``argus.peer`` label). It always answers 200, as it did before: ``status`` is ``degraded`` (the ``model`` check) while
 the model loads or after it failed to, and ``ok`` once a request would be served. ``503`` and ``starting`` are not
-used, because argus-iris and ``NudeNetClient.info()`` read the body while the model loads.
+used, because argus-iris and ``NudeNetClient.info()`` read the body while the model loads. A GPU model that failed to
+load stays ``degraded`` (and the HEALTHCHECK unhealthy) although each request still tries to load it again
+(``Resident.accepting``): a request may be served, but none is until a load succeeds.
 
 The model loads on a background thread at startup, so ``/health`` answers ``loading`` (then ``cpu`` or ``gpu``, or
 ``error``) instead of the port staying closed. ``/infer`` answers 503 until it is loaded. One inference runs at a time.
@@ -21,9 +25,11 @@ order within a class; none is pre-empted once it starts. No header is ``interact
 
 An image that holds VRAM (``Resident(..., device="gpu")``) also serves argus-cortex's resident admin routes,
 ``POST /admin/unload``, ``/admin/evict`` and ``/admin/wake``, behind ``Authorization: Bearer $ARGUS_ADMIN_TOKEN``
-(closed with a 503 while the token is unset, unless ``ARGUS_ADMIN_INSECURE=1`` opens them for local development, as
-argus-echo's engines do). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
+(``argus_cortex.auth.admin_bearer``: closed with a 503 while the token is unset. The one exception is for local
+development: ``ARGUS_ADMIN_INSECURE`` exactly ``1``, with the listen address (``--host``, else ``UVICORN_HOST``) and ``ARGUS_PUBLISHED_BIND`` both loopback). Unload and wake answer ``ResidentActionReply``, or 409 ``ResidentBusyReply`` while work
 runs; evict answers 501, as there is no CPU stage to evict to. After an unload the next request loads the model again.
+Only the admin routes take a token: ``/infer``, ``/health`` and each image's own route answer anyone who can reach the
+port, so publish it only where every host that can reach it may use it.
 
 Moved from argus-cull's ``sidecar-common/sidecar.py`` (argus-cortex#88).
 """
@@ -35,10 +41,13 @@ import heapq
 import itertools
 import logging
 import os
+import stat
+import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from pathlib import Path
 from typing import Any, Literal
 
 from argus_cortex.gpu_wire import PRIORITY_CLASSES, RESIDENT_VERSION
@@ -46,8 +55,10 @@ from argus_cortex.service import DependencyCheck, install_health
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 import argus_retina
+from argus_retina import declared
 
 __all__ = [
     "Busy",
@@ -56,9 +67,13 @@ __all__ = [
     "NotReady",
     "Resident",
     "UnreadableImage",
+    "capped_route",
     "create_app",
+    "decode_all",
     "decode_bgr",
     "form_images",
+    "lock_warning",
+    "upload_form",
 ]
 
 Detect = Callable[[list[bytes]], list[list[dict[str, Any]]]]
@@ -69,7 +84,8 @@ Device = Literal["cpu", "gpu"]
 # A GPU lease from argus-cortex's coordinator (argus-iris's broker, a host lock, or nothing), held for a block of work.
 Lease = Callable[[], AbstractContextManager[Any]]
 
-# The source commit, for /health (AGPL section 13). The image's Dockerfile sets it from the build.
+# The source commit, for /health (AGPL section 13). The image's Dockerfile sets it from the build. Read from the
+# environment only, not declared as a setting: it describes this one image, so a suite file must not name it.
 COMMIT_ENV = "ARGUS_RETINA_COMMIT"
 # ServiceHealth's ``service``: the package, the same for every image. The image is ``peer`` (and ``detector``).
 SERVICE = "argus-retina"
@@ -79,11 +95,20 @@ SERVICE = "argus-retina"
 # could OOM the server. OpenCV checks the header against OPENCV_IO_MAX_IMAGE_PIXELS before it allocates, but reads
 # it when cv2 is imported, so it is set here: every image module imports this one before anything imports cv2.
 # decode_bgr checks the decoded size too, so the budget holds (if not the allocation) should cv2 come first.
-MAX_PIXELS_ENV = "ARGUS_RETINA_MAX_PIXELS"
-MAX_PIXELS = int(os.environ.get(MAX_PIXELS_ENV, "") or 2**27)
+MAX_PIXELS = int(declared.value(declared.MAX_PIXELS))
 if not 0 < MAX_PIXELS < 2**64:  # OpenCV parses it as a size_t and aborts the process at import on anything else
-    raise ValueError(f"{MAX_PIXELS_ENV} must be a positive pixel count, not {MAX_PIXELS}")
+    raise ValueError(f"{declared.MAX_PIXELS.name} must be a positive pixel count, not {MAX_PIXELS}")
 os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(MAX_PIXELS)
+
+# The upload itself, before decode: one part, and the batch, so a client cannot fill memory with file bodies.
+# A 32 MiB part still holds a large JPEG under the pixel budget; 32 parts share 128 MiB rather than multiplying it.
+MAX_IMAGE_PARTS = 32
+MAX_PART_BYTES = 32 * 1024 * 1024
+MAX_UPLOAD_BYTES = 128 * 1024 * 1024
+# The whole request body, counted as it arrives, so upload_form's parser never holds or spools more. The extra
+# MiB is room for the multipart boundaries and part headers around a full batch.
+MAX_BODY_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
+_READ_CHUNK = 1024 * 1024
 
 
 class UnreadableImage(ValueError):
@@ -192,7 +217,7 @@ class AsyncPriorityGate:
         except BaseException:
             if turn.done() and not turn.cancelled():
                 self.release()  # handed the gate as it was cancelled: pass it on
-            else:
+            elif entry in self._waiting:  # a release() may have popped and skipped it already
                 self._waiting.remove(entry)
                 heapq.heapify(self._waiting)
             raise
@@ -213,6 +238,10 @@ class AsyncPriorityGate:
         for _rank, _arrival, priority, _turn in list(self._waiting):
             counts[priority] += 1
         return counts
+
+    def in_flight(self) -> int:
+        """Calls that hold the gate or wait for it. ``/admin/unload`` treats them as busy."""
+        return (1 if self._held else 0) + len(self._waiting)
 
 
 def request_priority(request: Request) -> str:
@@ -237,12 +266,80 @@ class NotReady(RuntimeError):
     """The model is loading or failed to load (503)."""
 
 
+def capped(request: Request, limit: int) -> Request:
+    """*request* with its body refused (413) once more than *limit* bytes arrive, before the rest is read."""
+    received = 0
+
+    async def receive() -> Any:
+        nonlocal received
+        message = await request.receive()
+        received += len(message.get("body", b""))
+        if received > limit:
+            raise HTTPException(status_code=413, detail=f"request body over {limit} bytes")
+        return message
+
+    return Request(request.scope, receive)
+
+
+def upload_form(request: Request) -> Any:
+    """``request.form()`` with the body capped at ``MAX_BODY_BYTES``: 413 before the rest is read.
+
+    Starlette parses the whole body before ``form_images`` sees a part, keeping text fields in memory and spooling
+    large files to disk with no total limit, so the part caps alone don't bound an upload.
+    """
+    return capped(request, MAX_BODY_BYTES).form()
+
+
+def capped_route(limit: int) -> type[APIRoute]:
+    """A route class (``route_class_override``) for a JSON route, whose body FastAPI would otherwise read whole."""
+
+    class CappedRoute(APIRoute):
+        def get_route_handler(self) -> Callable[[Request], Any]:
+            handler = super().get_route_handler()
+
+            async def handle(request: Request) -> Any:
+                return await handler(capped(request, limit))
+
+            return handle
+
+    return CappedRoute
+
+
+async def _read_part(item: Any, limit: int) -> bytes:
+    """The part's bytes, read in chunks, refusing past *limit* without buffering the rest."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await item.read(_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=f"image part over {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def form_images(form: Any) -> list[bytes]:
-    """Multipart file parts in the order they were sent (``f1``, ``f2``, ...)."""
+    """Every multipart file part in the order it was sent (callers name them ``f1``, ``f2``, ...; the name isn't read).
+
+    At most ``MAX_IMAGE_PARTS`` file parts, each at most ``MAX_PART_BYTES``, and ``MAX_UPLOAD_BYTES`` together.
+    A larger upload is 413. Parts are read in chunks, so an over-size body is not held first.
+    """
     blobs: list[bytes] = []
+    total = 0
+    seen = 0
     for _key, item in form.multi_items():
-        if hasattr(item, "read"):
-            blobs.append(await item.read())
+        if not hasattr(item, "read"):
+            continue
+        seen += 1
+        if seen > MAX_IMAGE_PARTS:
+            raise HTTPException(status_code=413, detail=f"more than {MAX_IMAGE_PARTS} image parts")
+        blob = await _read_part(item, MAX_PART_BYTES)
+        total += len(blob)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"upload over {MAX_UPLOAD_BYTES} bytes")
+        blobs.append(blob)
     return blobs
 
 
@@ -272,6 +369,23 @@ def decode_bgr(data: bytes) -> Any:
     if mat.shape[0] * mat.shape[1] > MAX_PIXELS:
         raise UnreadableImage(f"image over {MAX_PIXELS} pixels")
     return mat
+
+
+def decode_all(images: list[bytes]) -> Iterator[Any]:
+    """Every image decoded once now, so an unreadable one raises here; then the frames, one at a time, in order.
+
+    The frames kept hold at most ``MAX_PIXELS`` between them. One past that is dropped after its check and decoded
+    again when its turn comes, so a batch of small files can't unpack into many times one image's memory.
+    """
+    kept: list[Any] = []
+    room = MAX_PIXELS
+    for data in images:
+        frame = decode_bgr(data)
+        pixels = frame.shape[0] * frame.shape[1]
+        kept.append(frame if pixels <= room else None)
+        if pixels <= room:
+            room -= pixels
+    return (decode_bgr(data) if frame is None else frame for data, frame in zip(images, kept, strict=True))
 
 
 class Resident:
@@ -397,11 +511,14 @@ class Resident:
                 except NotReady as exc:
                     # ``_leased`` refused before the body ran. A NotReady from the body (the model isn't there) keeps
                     # the state the load recorded; a startup load already in progress is left alone.
-                    if not entered and self.state != "loading":
+                    if not entered and self.state not in ("loading", "error"):
                         self.log.warning("%s", exc)
                         self.error = str(exc)[:500]
-                        if self._model is None and self.state != "error":
+                        if self._model is None:
                             self.state = "unloaded"
+                    elif not entered and self.state == "error":
+                        # A failed load keeps its reason on /health: the refusal is not why the model is missing.
+                        self.log.warning("%s", exc)
                     raise
             finally:
                 self._lock.release()
@@ -433,7 +550,9 @@ class Resident:
         """Drop the model and free what it held. True when something was freed, False when it was already unloaded.
 
         A CPU image never unloads: the call returns False and the model stays, so the next request is still served.
-        Raises ``Busy`` while work runs or waits, and ``NotReady`` while a GPU model is loading.
+        Raises ``Busy`` while work runs or waits, including a call that holds or waits at the admission gate, and
+        ``NotReady`` while a GPU model is loading. A model that failed to load has nothing to free: it stays ``error``,
+        with its reason, so ``/health`` still reports the failure.
 
         The state is ``unloaded`` before ``release`` runs. A failure there (``torch.cuda.empty_cache``) is logged; the
         model stays dropped, and the next request loads it again.
@@ -446,10 +565,14 @@ class Resident:
             if not self._lock.acquire(blocking=False):
                 raise Busy(max(self._busy, 1))
             try:
-                if self._busy:  # a request waiting for the lock counts: it was accepted
-                    raise Busy(self._busy)
+                admitted = self.admission.in_flight()
+                if (
+                    self._busy or admitted
+                ):  # a request waiting for the lock or the admission gate counts: it was accepted
+                    raise Busy(max(self._busy, admitted))
                 freed, self._model = self._model is not None, None
-                self.state, self.error = "unloaded", ""
+                if freed or self.state != "error":  # nothing freed from a failed load: its failure stays reported
+                    self.state, self.error = "unloaded", ""
                 if freed and self._release is not None:
                     try:
                         self._release()
@@ -463,11 +586,19 @@ class Resident:
         return freed
 
     def wake(self) -> None:
-        """Load the model now, if it isn't loaded. Raises ``Busy``, or ``NotReady`` when it is loading or fails."""
+        """Load the model now, if it isn't loaded. Raises ``Busy``, or ``NotReady`` when it is loading or fails.
+
+        A CPU model that failed to load is not retried, as ``run`` does not retry it either.
+        """
         if self._model is not None:
             return
         if self.state == "loading":
             raise NotReady(f"{self.name} is loading")
+        if self.device == "cpu" and self.state == "error":
+            # run() does not retry a failed CPU load; wake() must not open a second path that does.
+            raise NotReady(
+                f"{self.name} is {self.state}: {self.error}" if self.error else f"{self.name} is {self.state}"
+            )
         if not self._lock.acquire(blocking=False):
             raise Busy(max(self._busy, 1))
         try:
@@ -543,6 +674,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
+        if resident.device == "gpu":
+            warn_if_admin_open(resident.log)
         if load:
             resident.start()
         gpu = coordinator_or_none(coordinator, resident.log) if coordinator is not None else None
@@ -586,7 +719,7 @@ def create_app(
             if not resident.accepting:
                 raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
             priority = request_priority(request)
-            async with request.form() as form:  # closes the spooled upload files
+            async with upload_form(request) as form:  # closes the spooled upload files
                 images = await form_images(form)
             if not images:
                 raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")
@@ -610,9 +743,91 @@ def create_app(
     return app
 
 
-def admin_insecure() -> bool:
-    """Whether ``ARGUS_ADMIN_INSECURE`` opens the admin routes while no ``ARGUS_ADMIN_TOKEN`` is set."""
-    return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
+def listen_host() -> str:
+    """The address the server listens on, for the admin opt-out.
+
+    An explicit ``--host`` wins, as it does for uvicorn: the images pass ``--host 0.0.0.0``, so there the opt-out never
+    applies even if ``UVICORN_HOST`` is loopback. The last ``--host`` wins, as it does for uvicorn. A ``--host`` with no
+    usable value is taken as ``0.0.0.0``, so the opt-out stays closed. Else ``UVICORN_HOST``. With neither, the address
+    is taken to be ``0.0.0.0``, so the opt-out stays closed.
+    """
+    args = sys.argv[1:]
+    host: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--host":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                host = args[i + 1]
+                i += 2
+                continue
+            return "0.0.0.0"
+        if arg.startswith("--host="):
+            value = arg.split("=", 1)[1]
+            if not value:
+                return "0.0.0.0"
+            host = value
+        i += 1
+    if host is not None:
+        return host
+    # uvicorn's own variable, read where uvicorn reads it: a value only the suite file holds would not be its address.
+    return os.environ.get("UVICORN_HOST", "0.0.0.0")
+
+
+def lock_warning(env: Mapping[str, str] = os.environ) -> str | None:
+    """Why the GPU lease's lock-file fallback would fail here, or None.
+
+    The GPU images run as a non-root user, and Docker creates a missing bind-mount directory as root, mode 755, so the
+    first lease that falls back to the host lock (the broker unreachable, say after a reboot) is refused. So is every
+    lease in a directory any user can write (cortex 0.21 on). Said once at startup, naming the path, rather than only
+    in the 503 of a later check (argus-retina#20).
+    """
+    # cortex's choice: ARGUS_GPU_COORDINATOR, else the broker when ARGUS_GPU_BROKER_URL is set.
+    url = env.get("ARGUS_GPU_BROKER_URL", "").strip()
+    coordinator = env.get("ARGUS_GPU_COORDINATOR", "").strip().lower() or ("broker" if url else "none")
+    fallback = env.get("ARGUS_GPU_BROKER_FALLBACK", "lease").strip().lower() or "lease"
+    if coordinator != "lease" and not (coordinator == "broker" and fallback == "lease"):
+        return None
+    path = env.get("ARGUS_GPU_LEASE_PATH", "").strip()
+    if not path:
+        from argus_cortex.gpu import default_lock_path  # noqa: PLC0415 - in the GPU images
+
+        path = default_lock_path()
+    lock = Path(path)
+    allowed = env.get("ARGUS_GPU_ALLOW_OPEN_LOCK_DIR", "").strip().lower() in ("1", "true", "yes", "on")
+    if not allowed and lock.parent.is_dir() and lock.parent.stat().st_mode & stat.S_IWOTH:
+        problem = "is in a directory every local user can write"
+    elif lock.exists():
+        if os.access(lock, os.R_OK | os.W_OK):
+            return None
+        problem = f"can't be opened by uid {os.getuid()}"
+    else:
+        # The lease makes a missing directory, so what has to be writable is the nearest one that is there.
+        there = next((d for d in lock.parents if d.exists()), lock.parent)
+        if os.access(there, os.W_OK | os.X_OK):
+            return None
+        fault = "isn't writable" if there == lock.parent else "is missing"
+        problem = f"can't be created by uid {os.getuid()} (its directory {fault})"
+    return (
+        f"the GPU lease lock {lock} {problem}, so a lease that falls back to it will be refused: "
+        "make the host's ARGUS_GPU_LOCK_DIR root:argus mode 3770 and join group 8120 (see the README)"
+    )
+
+
+def warn_if_admin_open(log: logging.Logger) -> bool:
+    """Say loudly at startup that the development opt-out leaves the admin routes open. True when it does.
+
+    The opt-out is still read on every request; this only makes it visible in the log.
+    """
+    from argus_cortex.auth import admin_insecure_refusal  # noqa: PLC0415 - CPU images serve no admin routes
+
+    if declared.ADMIN_TOKEN.get() or admin_insecure_refusal(listen_host()) is not None:
+        return False
+    log.warning(
+        "ARGUS_ADMIN_INSECURE=1 and ARGUS_ADMIN_TOKEN is not set: /admin/unload and /admin/wake answer anyone who "
+        "can reach this port. For local development only."
+    )
+    return True
 
 
 def add_admin_routes(app: FastAPI, resident: Resident) -> None:
@@ -622,17 +837,11 @@ def add_admin_routes(app: FastAPI, resident: Resident) -> None:
     bitsandbytes model can't move to the CPU). So ``/admin/evict`` refuses with 501 and changes nothing, rather than
     unloading under a name that promises a warm model, and a manifest declares only ``unload_path`` and ``warm_path``.
     """
-    from argus_cortex.auth import bearer  # noqa: PLC0415 - CPU images need no admin
+    from argus_cortex.auth import admin_bearer  # noqa: PLC0415 - CPU images need no admin
 
-    # Closed (503) while ARGUS_ADMIN_TOKEN is unset, unless ARGUS_ADMIN_INSECURE=1 opens them for local development:
-    # the rule argus-echo's engines follow. Both are read on every request, so neither needs a restart.
-    closed = bearer("ARGUS_ADMIN_TOKEN")
-    opened = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=True)
-
-    async def require_admin(request: Request) -> None:
-        await (opened if admin_insecure() else closed)(request)
-
-    admin = [Depends(require_admin)]
+    # The suite's rule (argus_cortex.auth): a set token is required, and without one the routes are closed (503) unless
+    # the development opt-out holds, on loopback only. Read on every request, so a change needs no restart.
+    admin = [Depends(admin_bearer(declared.ADMIN_TOKEN, listen_host=listen_host))]
 
     def act(action: Callable[[], bool | None]) -> Callable[[], Any]:
         async def route() -> Any:

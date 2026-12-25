@@ -17,11 +17,12 @@ import pytest
 from argus_cortex.gpu_wire import ResidentActionReply, ResidentBusyReply, ResidentHealth
 from argus_cortex.moderation.nudenet import NudeNetInfo
 from argus_cortex.service import ServiceHealth
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import argus_retina
 from argus_retina import sidecar
-from argus_retina.sidecar import NotReady, Resident, UnreadableImage, create_app, decode_bgr
+from argus_retina.sidecar import NotReady, Resident, UnreadableImage, create_app, decode_bgr, form_images
 
 
 def png(gray: bool = False) -> bytes:
@@ -80,6 +81,68 @@ def test_an_empty_part_is_a_422():
     c, r = client(fake_loader([]))
     r.load()
     assert c.post("/infer", files=[("f1", ("a.png", b"", "image/png"))]).status_code == 422
+
+
+class _Part:
+    """Yields *size* bytes in whatever chunks ``read`` is given, and records an unbounded read."""
+
+    def __init__(self, size: int):
+        self.size = size
+        self.given = 0
+        self.unbounded = False
+
+    async def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            self.unbounded = True
+            self.given = self.size
+            return b"x" * self.size
+        if self.given >= self.size:
+            return b""
+        take = min(n, self.size - self.given)
+        self.given += take
+        return b"x" * take
+
+
+class _Form:
+    def __init__(self, parts: list[_Part]):
+        self._parts = parts
+
+    def multi_items(self):
+        return [(f"f{i}", part) for i, part in enumerate(self._parts, start=1)]
+
+
+async def test_form_images_returns_a_small_part():
+    assert await form_images(_Form([_Part(4)])) == [b"xxxx"]
+
+
+async def test_form_images_stops_reading_a_part_past_thirty_two_mebibytes():
+    # Today's form_images calls read() with no size, so this part is buffered whole and accepted.
+    part = _Part(40 * 1024 * 1024)
+    with pytest.raises(HTTPException) as exc:
+        await form_images(_Form([part]))
+    assert exc.value.status_code == 413
+    assert part.unbounded is False
+    assert part.given < 40 * 1024 * 1024
+
+
+async def test_form_images_refuses_a_thirty_third_file_part():
+    parts = [_Part(1) for _ in range(33)]
+    with pytest.raises(HTTPException) as exc:
+        await form_images(_Form(parts))
+    assert exc.value.status_code == 413
+    assert "32" in str(exc.value.detail)
+
+
+def test_a_body_over_the_cap_is_413_before_it_is_parsed(monkeypatch):
+    # A text field is never a file part, so form_images' caps don't see it: only the body cap does.
+    monkeypatch.setattr(sidecar, "MAX_BODY_BYTES", 4096)
+    calls: list[int] = []
+    c, r = client(fake_loader(calls))
+    r.load()
+    files = [("f1", ("a.png", png(), "image/png"))]
+    assert c.post("/infer", files=files, data={"x": "a" * 8192}).status_code == 413
+    assert calls == []
+    assert c.post("/infer", files=files).status_code == 200
 
 
 def test_opencv_refuses_images_over_the_pixel_budget_before_decoding():
@@ -325,6 +388,21 @@ def test_a_cpu_image_has_no_admin_routes():
     assert c.post("/admin/unload").status_code == 404
 
 
+def test_wake_does_not_retry_a_failed_cpu_load():
+    loads: list[int] = []
+
+    def load():
+        loads.append(1)
+        raise RuntimeError("no model")
+
+    r = Resident("NudeNet", load, {})
+    r.load()
+    assert r.state == "error" and loads == [1]
+    with pytest.raises(NotReady, match="error"):
+        r.wake()
+    assert loads == [1] and r.state == "error"
+
+
 def test_unloading_a_cpu_resident_leaves_it_servable():
     # CPU images never unload. Doing it anyway used to drop the model and leave every request 503, because only a
     # GPU resident loads again.
@@ -408,6 +486,37 @@ def test_an_unloaded_gpu_model_loads_on_the_next_request():
     assert loads == [1, 1] and r.state == "gpu"
 
 
+def test_unload_while_an_infer_holds_the_admission_gate_is_a_409():
+    """A call that holds the admission gate has not yet incremented ``_busy``. Unload must still refuse."""
+    c, r = gpu_client()
+    r.load()
+    held, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        async def inner() -> None:
+            await r.admission.acquire()
+            try:
+                held.set()
+                await asyncio.to_thread(done.wait)
+            finally:
+                r.admission.release()
+
+        asyncio.run(inner())
+
+    t = threading.Thread(target=hold, daemon=True)
+    t.start()
+    try:
+        assert held.wait(5)
+        resp = c.post("/admin/unload")
+        assert resp.status_code == 409
+        busy = ResidentBusyReply.model_validate(resp.json())
+        assert busy.active >= 1 and r.state == "gpu"
+    finally:
+        done.set()
+        t.join(5)
+    assert c.post("/admin/unload").status_code == 200
+
+
 def test_unload_while_busy_is_a_409_and_does_nothing():
     started, release = threading.Event(), threading.Event()
 
@@ -469,6 +578,77 @@ def test_admin_routes_are_closed_without_a_token_unless_opened(monkeypatch):
     assert c.post("/admin/unload").status_code == 503
     monkeypatch.setenv("ARGUS_ADMIN_INSECURE", "1")  # read per request: no restart
     assert c.post("/admin/unload").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ARGUS_ADMIN_INSECURE", "true"),  # only exactly 1
+        ("UVICORN_HOST", "0.0.0.0"),
+        ("UVICORN_HOST", None),  # the images: --host on the command line, so the listen address is taken to be open
+        ("ARGUS_PUBLISHED_BIND", "0.0.0.0"),
+        ("ARGUS_PUBLISHED_BIND", None),
+    ],
+)
+def test_the_admin_opt_out_counts_on_loopback_only(monkeypatch, caplog, name, value):
+    if value is None:
+        monkeypatch.delenv(name)
+    else:
+        monkeypatch.setenv(name, value)
+    c, r = gpu_client()
+    r.load()
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        assert c.post(path).status_code == 503, path
+    assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
+
+
+@pytest.mark.parametrize("argv_host", [["--host", "0.0.0.0"], ["--host=0.0.0.0"]])
+def test_the_admin_opt_out_follows_uvicorns_host_flag_not_uvicorn_host(monkeypatch, caplog, argv_host):
+    """The images pass ``--host 0.0.0.0``. ``UVICORN_HOST=127.0.0.1`` must not open ``/admin/*`` on that bind."""
+    monkeypatch.setattr(sys, "argv", ["uvicorn", "argus_retina.singguard:app", *argv_host, "--port", "8080"])
+    c, r = gpu_client()
+    r.load()
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        assert c.post(path).status_code == 503, path
+    assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "argv_host",
+    [
+        ["--host", "127.0.0.1", "--host", "0.0.0.0"],
+        ["--host=127.0.0.1", "--host=0.0.0.0"],
+        ["--host", "127.0.0.1", "--host=0.0.0.0"],
+    ],
+)
+def test_the_admin_opt_out_follows_the_last_host_flag(monkeypatch, caplog, argv_host):
+    """uvicorn keeps the last ``--host``. An earlier loopback value must not open ``/admin/*`` on the later bind."""
+    monkeypatch.setattr(sys, "argv", ["uvicorn", "argus_retina.singguard:app", *argv_host, "--port", "8080"])
+    c, r = gpu_client()
+    r.load()
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        assert c.post(path).status_code == 503, path
+    assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
+
+
+@pytest.mark.parametrize("argv_host", [["--host"], ["--host", "--port", "8080"], ["--host="]])
+def test_an_empty_or_valueless_host_flag_keeps_the_admin_opt_out_closed(monkeypatch, caplog, argv_host):
+    """A ``--host`` with no usable value must not fall through to loopback ``UVICORN_HOST``."""
+    monkeypatch.setattr(sys, "argv", ["uvicorn", "argus_retina.singguard:app", *argv_host])
+    c, r = gpu_client()
+    r.load()
+    for path in ("/admin/unload", "/admin/evict", "/admin/wake"):
+        assert c.post(path).status_code == 503, path
+    assert not sidecar.warn_if_admin_open(r.log) and "ARGUS_ADMIN_INSECURE" not in caplog.text
+
+
+@pytest.mark.parametrize("token", ["", "   "])
+def test_a_blank_admin_token_is_no_token(monkeypatch, token):
+    monkeypatch.delenv("ARGUS_ADMIN_INSECURE")
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", token)  # what compose's ${ARGUS_ADMIN_TOKEN:-} passes when unset
+    c, r = gpu_client()
+    r.load()
+    assert c.post("/admin/unload", headers={"Authorization": "Bearer "}).status_code == 503
 
 
 def test_admin_insecure_does_not_waive_a_token_that_is_set(monkeypatch):
@@ -729,7 +909,7 @@ def _gpu_app(coordinator) -> TestClient:
 
 def test_a_gpu_image_registers_at_startup_and_signs_off(broker, monkeypatch):
     seen, coordinator = broker
-    monkeypatch.setenv("ARGUS_GPU_BROKER_URL", "http://broker.invalid:8120")
+    monkeypatch.setenv("ARGUS_GPU_BROKER_URL", "https://broker.invalid:8120")  # cortex: no token over plain http
     monkeypatch.setenv("ARGUS_GPU_BROKER_TOKEN", "caller-secret")
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "admin-secret")
     with _gpu_app(coordinator):
@@ -872,12 +1052,16 @@ def test_infer_refuses_an_unknown_priority_with_a_400():
 def test_the_healthcheck_takes_only_a_port_number_from_the_environment(port, monkeypatch):
     from argus_retina import healthcheck
 
+    opened: list[object] = []  # recorded, not raised: a broad except in main() could swallow a raise
+
     def urlopen(*a, **k):
-        raise AssertionError("opened a URL")
+        opened.append(a)
+        raise OSError("unreachable")
 
     monkeypatch.setenv("PORT", port)
     monkeypatch.setattr(healthcheck.urllib.request, "urlopen", urlopen)
     assert healthcheck.main() == 1
+    assert opened == []  # "８０" too: fullwidth digits pass str.isdigit and int(), but not str.isascii
 
 
 # --- /infer takes its place in line before a worker thread -----------------------------------------------------------
@@ -970,3 +1154,65 @@ def test_a_refused_startup_lease_keeps_the_reason_a_request_s_load_failed():
     r._lease = lease
     r.load_leased()
     assert r.state == "error" and "CUDA out of memory" in r.error
+
+
+def test_a_waiter_cancelled_after_a_release_skipped_its_turn_still_raises_cancelled_error():
+    """A cancel cancels the waiter's turn at once; a release() before the waiter resumes pops that turn and skips it.
+    The waiter's cleanup then removed an entry no longer in the heap: ValueError in place of CancelledError."""
+
+    async def scenario() -> None:
+        gate = sidecar.AsyncPriorityGate()
+        await gate.acquire()
+        waiter = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        assert gate.waiting()["interactive"] == 1
+        waiter.cancel()
+        gate.release()  # before the waiter runs again
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert gate.waiting()["interactive"] == 0
+        await asyncio.wait_for(gate.acquire(), 1)  # the gate was freed, not left held
+        gate.release()
+
+    asyncio.run(scenario())
+
+
+def test_a_refused_lease_keeps_the_reason_a_load_failed():
+    leases = Leases()
+    r = Resident(
+        "Guard", lambda: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")), {}, device="gpu", lease=leases
+    )
+    r.load_leased()
+    assert r.state == "error" and "CUDA out of memory" in r.error
+    leases.refuse = TimeoutError("broker queue full")
+    with pytest.raises(NotReady, match="broker queue full"):
+        r.detect([b"x"])
+    assert r.state == "error" and "CUDA out of memory" in r.error  # the refusal is not why the model is missing
+    assert "CUDA out of memory" in r.health()["error"]
+
+
+def test_unloading_a_model_that_failed_to_load_keeps_the_failure():
+    c, r = gpu_client(lambda: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")))
+    r.load()
+    assert r.state == "error"
+    body = c.post("/admin/unload").json()
+    assert body["unloaded"] is False and body["model_state"] == "error"
+    assert "CUDA out of memory" in r.error and not r.ready
+    assert c.get("/health").json()["status"] == "degraded"
+
+
+def test_an_open_admin_switch_is_logged_at_startup(caplog, monkeypatch):
+    _, r = gpu_client()  # the fixture sets ARGUS_ADMIN_INSECURE=1 with no token
+    with caplog.at_level("WARNING"), TestClient(create_app(r, load=False)):
+        pass
+    assert "ARGUS_ADMIN_INSECURE" in caplog.text
+    caplog.clear()
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "s3cret")  # a token is required anyway: nothing is open
+    with caplog.at_level("WARNING"), TestClient(create_app(r, load=False)):
+        pass
+    assert "ARGUS_ADMIN_INSECURE" not in caplog.text
+    monkeypatch.delenv("ARGUS_ADMIN_TOKEN")
+    cpu = Resident("NudeNet", lambda: lambda images: [[] for _ in images], {})
+    with caplog.at_level("WARNING"), TestClient(create_app(cpu, load=False)):
+        pass
+    assert "ARGUS_ADMIN_INSECURE" not in caplog.text  # a CPU image serves no admin routes

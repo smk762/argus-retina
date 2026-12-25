@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # argus-retina EraX-NSFW V1.0 (YOLO11s, CPU). Build from the repo root:
 #   docker build -f images/erax/Dockerfile -t argus-retina-erax .
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 curl \
@@ -35,9 +35,6 @@ USER retina
 ENV PYTHONUNBUFFERED=1 \
     CUDA_VISIBLE_DEVICES= \
     YOLO_CONFIG_DIR=/tmp/Ultralytics \
-    ERAX_MODEL=/models/erax_nsfw_yolo11s.pt \
-    ERAX_CONF=0.2 \
-    ERAX_IOU=0.3 \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-erax" \
       org.opencontainers.image.description="EraX-NSFW V1.0 (YOLO11s) behind argus-retina's /infer and /health" \

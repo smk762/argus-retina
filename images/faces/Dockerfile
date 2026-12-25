@@ -5,7 +5,7 @@
 # No weights in the image. buffalo_l has no licence that allows publishing it, and MiVOLO's ONNX is produced by
 # argus-curator mivolo-convert rather than downloaded. Mount the pack at /models/insightface and the ONNX at
 # /models/faces/mivolo_v2_d1_384.onnx. Without them the server stays up, /health reports error, and the HEALTHCHECK fails.
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 WORKDIR /app
 COPY images/faces/requirements.txt /tmp/requirements.txt
@@ -36,12 +36,7 @@ RUN SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION} pip install --no-cache-dir ".[serv
 USER retina
 ENV PYTHONUNBUFFERED=1 \
     HOME=/tmp \
-    INSIGHTFACE_ROOT=/models/insightface \
-    FACES_PACK=buffalo_l \
-    MIVOLO_MODEL=/models/faces/mivolo_v2_d1_384.onnx \
-    FACES_DET_THRESH=0.5 \
-    FACES_GPU_MEM_LIMIT_MB=1024 \
-    LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib:/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cufft/lib:/usr/local/lib/python3.12/site-packages/nvidia/curand/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib \
+    LD_LIBRARY_PATH=/usr/local/lib/python3.13/site-packages/nvidia/cuda_runtime/lib:/usr/local/lib/python3.13/site-packages/nvidia/cuda_nvrtc/lib:/usr/local/lib/python3.13/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.13/site-packages/nvidia/cufft/lib:/usr/local/lib/python3.13/site-packages/nvidia/curand/lib:/usr/local/lib/python3.13/site-packages/nvidia/cudnn/lib \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-faces" \
       org.opencontainers.image.description="InsightFace buffalo_l and MiVOLO behind POST /faces, /health and /admin (GPU; weights mounted)" \

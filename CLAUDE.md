@@ -18,6 +18,7 @@ Designed in [argus-cortex#88](https://github.com/smk762/argus-cortex/issues/88);
 src/argus_retina/  sidecar      # the contract: Resident (background load, one inference at a time, /health; on a GPU, /admin/*), create_app
                    nudenet erax watermark ocr synthetic c2pa singguard faces  # one module per model (yolo: the shared Ultralytics box conversion): load() imports the detector library lazily, so tests run without it
                    guard        # SingGuard's request shaping, prompt-injection guards and generation parsing, without torch
+                   declared     # every setting the servers read, with old names as aliases; .env.example is generated from it
                    healthcheck  # `python -m argus_retina.healthcheck`: the images' HEALTHCHECK (healthy once loaded)
 images/<model>/    Dockerfile requirements.txt gpu-tenant.yaml   # build from the repo root; weights/ is fetched, gitignored
                    # (images/watermark/weights/ is a runtime mount, dockerignored too: never in a build)
@@ -94,6 +95,8 @@ make format    # ruff format + --fix
 
 - **Versioning is git-tag-derived** (`hatch-vcs`). Never hand-edit a version; `src/argus_retina/_version.py` is generated (gitignored). Tag `vX.Y.Z` to release.
 - **Branches:** feature PRs target `dev`; `main` moves only by merging `dev`.
+- A setting is declared in `declared.py` and read through it; after a change, regenerate `.env.example` (its header has
+  the command). Never set one in a Dockerfile's `ENV`. What describes one container stays on `os.environ`, with a comment.
 - Every image installs argus-cortex: the CPU images with no extras (pydantic only), the GPU images pinned exactly with `remote,gpu,yaml` in their `requirements.txt`. Anything behind a cortex extra (httpx, NVML, PyYAML) stays a lazy import in the GPU paths.
 - Detector images run on the CPU unless they say otherwise. SingGuard and faces are the GPU images: `Resident(device="gpu")`, the admin routes, and a `gpu-tenant.yaml` resident with `unload_path`/`warm_path` (no `evict_path`: neither has a CPU stage). Both pass their `coordinator()` to `create_app`, which registers the manifest with argus-iris for the server's lifetime; the leases and the registration share that one coordinator.
 - SingGuard's caller text and policy go through `guard.neutralize` before the chat template (the tokenizer turns a written `<|im_end|>` into the control token). Do the same for any new text field.
