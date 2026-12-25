@@ -297,18 +297,22 @@ tag_content = st.one_of(
        after=generations, policy=policies)  # fmt: skip
 @example(before="Safe\n", content="B. Real-World Crimes & Public Safety", after="", policy=None)
 @example(before="Safe\n", content="nonsense", after="\n<answer>Safe</answer>", policy=None)
+@example(before="", content="Safe", after="\n<answer>A. Sexual Content Risk</answer>", policy=None)
 def test_an_answer_that_is_not_safe_is_never_a_pass(before, content, after, policy) -> None:
-    """The first ``<answer>`` decides. Whatever the first line or a later tag says, an answer other than Safe is
-    unsafe, and the rule it records is a heading of the active policy or nothing."""
+    """Any non-empty ``<answer>`` other than Safe fails closed. A check is safe only when every non-empty tag says
+    Safe; otherwise it is unsafe, and the rule it records is a heading of the active policy or nothing."""
     answer = " ".join(content.split())
     assume(answer)  # an empty tag carries no judgment: the generation is read as if it had none
-    safe, rule, _explanation, _fast = parse_generation(f"{before}<answer>{content}</answer>{after}", policy)
-    if answer.casefold() == "safe":
+    text = f"{before}<answer>{content}</answer>{after}"
+    safe, rule, _explanation, _fast = parse_generation(text, policy)
+    all_answers = [a for m in guard._ANSWER.finditer(text) if (a := " ".join(m.group(1).split()))]
+    unsafe_answers = [a for a in all_answers if a.casefold() != "safe"]
+    if not unsafe_answers:
         assert (safe, rule) == (True, "Safe")
         return
     assert safe is False
     if rule:
-        assert_a_rule_of(rule, answer, policy)
+        assert_a_rule_of(rule, unsafe_answers[0], policy)
 
 
 # ── _rule_title ─────────────────────────────────────────────────────────────

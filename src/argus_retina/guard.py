@@ -322,8 +322,13 @@ def parse_generation(text: str, policy: str | None = None) -> tuple[bool, str, s
     if not raw:
         raise NoVerdict("SingGuard returned an empty generation")
     fast_safe = _first_line_verdict(raw)
-    match = _ANSWER.search(raw)
-    answer = " ".join(match.group(1).split()) if match else ""
+    matches = list(_ANSWER.finditer(raw))
+    match = matches[0] if matches else None
+    answers = [a for m in matches if (a := " ".join(m.group(1).split()))]
+    # Fail closed when non-empty <answer> tags disagree: any tag other than Safe makes the check unsafe, so a quoted
+    # <answer>Safe</answer> in the reasoning cannot turn an unsafe verdict into a pass.
+    unsafe_answers = [a for a in answers if a.casefold() != "safe"]
+    answer = unsafe_answers[0] if unsafe_answers else (answers[0] if answers else "")
     # The explanation is everything before the tag, less the verdict line when there is one.
     body = raw[: match.start()] if match else raw
     if fast_safe is not None:

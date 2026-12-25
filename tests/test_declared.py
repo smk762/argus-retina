@@ -122,24 +122,73 @@ def test_blank_settings_are_the_defaults(module):
     assert read(module, list(DEFAULTS[module]), blank) == DEFAULTS[module]
 
 
+def _env_keys(dockerfile_text: str) -> set[str]:
+    """Every key declared by ENV instructions, in both ``ENV K=V ...`` and legacy ``ENV K V`` forms."""
+    text = re.sub(r"\\[ \t]*\n", " ", dockerfile_text)
+    keys: set[str] = set()
+    for line in text.splitlines():
+        match = re.match(r"^\s*ENV\s+(.*)$", line, re.IGNORECASE)
+        if not match:
+            continue
+        rest = match.group(1).strip()
+        if not rest:
+            continue
+        eq_keys = re.findall(r"(?:^|\s)([A-Z][A-Z0-9_]*)=", rest)
+        if eq_keys:
+            keys.update(eq_keys)
+        else:
+            # Legacy form: ENV KEY value (single key, value is the rest of the line).
+            legacy = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\b", rest)
+            if legacy:
+                keys.add(legacy.group(1))
+    return keys
+
+
 @pytest.mark.parametrize("dockerfile", sorted(ROOT.glob("images/*/Dockerfile")), ids=lambda p: p.parent.name)
 def test_no_image_sets_a_declared_setting(dockerfile):
     """Set in the image, the new name would beat a deployment that still sets the old one."""
-    text = re.sub(r"\\[ \t]*\n", " ", dockerfile.read_text())
-    env = " ".join(line for line in text.splitlines() if re.match(r"\s*ENV\s", line, re.IGNORECASE))
-    assert "ARGUS_RETINA_COMMIT=" in env  # the ENV lines were found
-    assert NAMES.isdisjoint(re.findall(r"([A-Z][A-Z0-9_]*)=", env))
+    keys = _env_keys(dockerfile.read_text())
+    assert "ARGUS_RETINA_COMMIT" in keys  # the ENV lines were found
+    assert NAMES.isdisjoint(keys)
+
+
+def test_env_keys_sees_legacy_space_separated_env():
+    keys = _env_keys("ENV FOO bar baz\nENV A=1 \\\n  B=2\n")
+    assert keys == {"FOO", "A", "B"}
+
+
+def _check_compose_environment(compose: dict) -> dict[str, str]:
+    """Check every service's environment individually so one service cannot mask another's bad entry."""
+    old = {s.name: s.aliases[0] for s in RENAMED}
+    ours: dict[str, str] = {}
+    for service_name, service in compose["services"].items():
+        env = dict(entry.split("=", 1) for entry in service["environment"])
+        bad_old = set(old.values()) & set(env)
+        assert not bad_old, f"{service_name} passes retired setting(s): {sorted(bad_old)}"
+        for name, value in env.items():
+            if name in old:
+                expected = f"${{{name}:-${{{old[name]}:-}}}}"
+                assert value == expected, f"{service_name} sets {name}={value!r}, expected {expected!r}"
+                ours[name] = value
+    return ours
 
 
 def test_compose_falls_back_to_the_old_name_and_sets_no_default():
     """A default here would beat an old name set in an override file, as one in the image would."""
-    old = {s.name: s.aliases[0] for s in RENAMED}
-    passed = {}
-    for service in yaml.safe_load((ROOT / "compose.yaml").read_text())["services"].values():
-        passed |= dict(entry.split("=", 1) for entry in service["environment"])
-    assert not set(old.values()) & set(passed)
-    ours = {name: value for name, value in passed.items() if name in old}
-    assert ours and ours == {name: f"${{{name}:-${{{old[name]}:-}}}}" for name in ours}
+    ours = _check_compose_environment(yaml.safe_load((ROOT / "compose.yaml").read_text()))
+    assert ours
+
+
+def test_compose_check_catches_a_bad_value_even_when_a_later_service_is_valid():
+    sample = RENAMED[0]
+    compose = {
+        "services": {
+            "first": {"environment": [f"{sample.name}=literal-default"]},
+            "second": {"environment": [f"{sample.name}=${{{sample.name}:-${{{sample.aliases[0]}:-}}}}"]},
+        }
+    }
+    with pytest.raises(AssertionError, match="first"):
+        _check_compose_environment(compose)
 
 
 def test_a_setting_without_a_default_is_not_read_as_text(monkeypatch):
