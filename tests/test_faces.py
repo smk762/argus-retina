@@ -18,7 +18,7 @@ from argus_retina.faces import (
     mivolo_batch,
     xyxy_to_xywh,
 )
-from argus_retina.sidecar import Busy, Resident
+from argus_retina.sidecar import Busy, Resident, create_app
 
 
 def png() -> bytes:
@@ -179,7 +179,10 @@ def test_only_one_faces_request_decodes_at_a_time_and_a_waiting_one_is_busy(monk
     monkeypatch.setattr(faces, "decode_all", slow)
     monkeypatch.setattr(faces, "detect", lambda _models, frames: [[] for _ in frames])
     codes = []
-    with TestClient(faces.app) as client:
+    # Its own app: entering faces.app would start the module's real resident loading, and leave it failed for later tests.
+    app = create_app(resident, load=False, infer=False)
+    app.add_api_route("/faces", faces.faces_route, methods=["POST"])
+    with TestClient(app) as client:  # one event loop for both requests
 
         def post():
             codes.append(client.post("/faces", files=[("f1", ("a.png", png(), "image/png"))]).status_code)
