@@ -4,13 +4,14 @@
 embedding, the detector keypoints and head pose, and MiVOLO's age and gender. Clustering, the under-18 rule and which
 reading wins stay with the caller (curator). Thresholds do too: this only senses.
 
-The weights are not in the image. InsightFace's ``buffalo_l`` pack has no licence that allows redistributing it, so
-it is mounted at ``INSIGHTFACE_ROOT`` (``/models/insightface/models/buffalo_l``). MiVOLO v2 is Apache-2.0; its ONNX
-is produced by ``argus-curator mivolo-convert`` and mounted at ``MIVOLO_MODEL``. Neither file is fetched.
+The weights are not in the image. InsightFace's ``buffalo_l`` pack has no licence that allows redistributing it, so it
+is mounted at ``ARGUS_RETINA_INSIGHTFACE_ROOT`` (``/models/insightface/models/buffalo_l``). MiVOLO v2 is Apache-2.0; its
+ONNX is produced by ``argus-curator mivolo-convert`` and mounted at ``ARGUS_RETINA_MIVOLO_MODEL``. Neither file is
+fetched.
 
-Measured on a 3090 with the arena cap (curator, argus-curator#189): about 900 MB once loaded and 1,470 MB at peak.
-The CUDA arena grows only by what an allocation asks, up to ``FACES_GPU_MEM_LIMIT_MB`` per session, and ONNX Runtime
-does not hand it back on unload: argus-iris should stop the container to free the card.
+Measured on a 3090 with the arena cap (curator, argus-curator#189): about 900 MB once loaded and 1,470 MB at peak. The
+CUDA arena grows only by what an allocation asks, up to ``ARGUS_RETINA_FACES_GPU_MEM_LIMIT_MB`` per session, and ONNX
+Runtime does not hand it back on unload: argus-iris should stop the container to free the card.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from argus_cortex import settings
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
+from argus_retina import declared
 from argus_retina.sidecar import (
     NotReady,
     Resident,
@@ -54,11 +56,11 @@ MODEL_MB = 1000
 _RIGHT_EYE = (36, 37, 38, 39, 40, 41)
 _LEFT_EYE = (42, 43, 44, 45, 46, 47)
 
-ROOT = Path(os.environ.get("INSIGHTFACE_ROOT", "/models/insightface"))
-PACK = os.environ.get("FACES_PACK", "buffalo_l")
-MIVOLO = Path(os.environ.get("MIVOLO_MODEL", "/models/faces/mivolo_v2_d1_384.onnx"))
-DET_THRESH = float(os.environ.get("FACES_DET_THRESH", "0.5") or "0.5")
-GPU_MEM_LIMIT_MB = int(os.environ.get("FACES_GPU_MEM_LIMIT_MB", "") or 1024)
+ROOT = Path(declared.value(declared.INSIGHTFACE_ROOT))
+PACK = declared.value(declared.FACES_PACK)
+MIVOLO = Path(declared.value(declared.MIVOLO_MODEL))
+DET_THRESH = float(declared.value(declared.FACES_DET_THRESH))
+GPU_MEM_LIMIT_MB = int(declared.value(declared.FACES_GPU_MEM_LIMIT_MB))
 
 
 def pack_dir() -> Path:

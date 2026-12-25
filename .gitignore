@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 dist/
+# Local settings (.env.example is the committed one)
+.env
 build/
 *.egg-info/
 .pytest_cache/

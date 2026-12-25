@@ -101,8 +101,10 @@ services:
       argus.port: "8080"
     environment:
       - ARGUS_PEER=singguard
-      - SINGGUARD_QUANT=${SINGGUARD_QUANT:-4bit}
-      - SINGGUARD_FORCE_THINKING=${SINGGUARD_FORCE_THINKING:-}
+      # The name after the last :- is the old one, so a .env that sets it still works. Blank is unset: the server's
+      # own default applies (.env.example), and so does an old name set in an override file.
+      - ARGUS_RETINA_SINGGUARD_QUANT=${ARGUS_RETINA_SINGGUARD_QUANT:-${SINGGUARD_QUANT:-}}
+      - ARGUS_RETINA_SINGGUARD_FORCE_THINKING=${ARGUS_RETINA_SINGGUARD_FORCE_THINKING:-${SINGGUARD_FORCE_THINKING:-}}
       - ARGUS_ADMIN_TOKEN=${ARGUS_ADMIN_TOKEN:-}
       # GPU leases (argus_cortex.gpu): the host's settings, as the suite's other GPU stages take them. Unset is none.
       # ARGUS_GPU_BROKER_URL and _TOKEN alone ask argus-iris, falling back to a host lock at ARGUS_GPU_LEASE_PATH, and
@@ -151,8 +153,8 @@ services:
       argus.port: "8080"
     environment:
       - ARGUS_PEER=faces
-      - FACES_DET_THRESH=${FACES_DET_THRESH:-0.5}
-      - FACES_GPU_MEM_LIMIT_MB=${FACES_GPU_MEM_LIMIT_MB:-1024}
+      - ARGUS_RETINA_FACES_DET_THRESH=${ARGUS_RETINA_FACES_DET_THRESH:-${FACES_DET_THRESH:-}}
+      - ARGUS_RETINA_FACES_GPU_MEM_LIMIT_MB=${ARGUS_RETINA_FACES_GPU_MEM_LIMIT_MB:-${FACES_GPU_MEM_LIMIT_MB:-}}
       - ARGUS_ADMIN_TOKEN=${ARGUS_ADMIN_TOKEN:-}
       - ARGUS_GPU_COORDINATOR=${ARGUS_GPU_COORDINATOR:-}
       - ARGUS_GPU_BROKER_URL=${ARGUS_GPU_BROKER_URL:-}

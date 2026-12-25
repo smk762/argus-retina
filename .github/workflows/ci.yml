@@ -17,6 +17,8 @@ jobs:
       ruff-version: "0.15.16"
       python-versions: '["3.12", "3.13"]'
       test-extras: "dev"
+      # .env.example is generated from the declared settings (argus-cortex ADR-0010).
+      post-test: "uv run --no-sync python -m argus_cortex.settings --env-example argus_retina.declared:SETTINGS --check"
 
   images:
     # Every image still builds (weights fetched and checked, server installed); nothing is pushed.

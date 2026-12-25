@@ -9,17 +9,13 @@ when slow decided, ``fast_verdict`` and ``fast_rule`` say what fast flagged. Pol
 verdict stay with the callers.
 
 The weights are not in the image. On the first load they are fetched from the Hub at a pinned commit into
-``SINGGUARD_DIR`` (a volume; 8.9 GB), and every file is checked against the sha256 pinned below before it is used;
-later loads read the volume and need no network. Moved from argus-cull's ``singguard/`` (argus-retina#9).
+``ARGUS_RETINA_SINGGUARD_DIR`` (a volume; 8.9 GB), and every file is checked against the sha256 pinned below before it
+is used; later loads read the volume and need no network. Moved from argus-cull's ``singguard/`` (argus-retina#9).
 
-Settings: ``SINGGUARD_DIR`` (``/models/singguard``), ``SINGGUARD_QUANT`` (``4bit``, about 3.5 GB of VRAM, or
-``bf16``, about 9 GB), ``SINGGUARD_MAX_NEW_TOKENS`` (2048, the reasoning modes' budget: a generation cut off before
-its ``<answer>`` is a failed check), ``SINGGUARD_MAX_NEW_TOKENS_FAST`` (256), ``SINGGUARD_FORCE_THINKING`` (judge
-every request in one mode, whatever it asks for). GPU leases come from the host-wide ``ARGUS_GPU_*`` settings
-(``argus_cortex.gpu.coordinator_from_env``: ``ARGUS_GPU_BROKER_URL`` asks argus-iris, unset takes none); the tenant
-is named by ``images/singguard/gpu-tenant.yaml``, copied into the image at ``/app/gpu-tenant.yaml``, and registered
-with the broker at startup. The weights are Apache-2.0 (SingGuard-4b and its base,
-Qwen3-VL-4B-Instruct).
+Settings: the ``SINGGUARD_*`` ones in :mod:`argus_retina.declared`. GPU leases come from the host-wide ``ARGUS_GPU_*``
+settings (``argus_cortex.gpu.coordinator_from_env``: ``ARGUS_GPU_BROKER_URL`` asks argus-iris, unset takes none); the
+tenant is named by ``images/singguard/gpu-tenant.yaml``, copied into the image at ``/app/gpu-tenant.yaml``, and
+registered with the broker at startup. The weights are Apache-2.0 (SingGuard-4b and its base, Qwen3-VL-4B-Instruct).
 """
 
 from __future__ import annotations
@@ -41,7 +37,7 @@ from argus_cortex.hashing import sha256_file
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
-from argus_retina import guard
+from argus_retina import declared, guard
 from argus_retina.sidecar import NotReady, Resident, configure_logging, create_app
 
 MODEL_ID = "inclusionAI/SingGuard-4b"  # was inclusionAI/Sing-Guard-4b; the old name redirects
@@ -68,28 +64,31 @@ FILES = {
 VERIFIED = ".argus-retina-verified"
 
 
-def _int_env(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
+def _positive(setting: settings.Setting) -> int:
+    """*setting* as a positive whole number; its default for anything else."""
+    default = int(setting.default or 0)
     try:
-        value = int(raw) if raw else default
+        value = int(declared.value(setting))
     except ValueError:
         value = default
     return value if value > 0 else default
 
 
-DIR = Path(os.environ.get("SINGGUARD_DIR", "/models/singguard"))
-QUANT = os.environ.get("SINGGUARD_QUANT", "4bit").strip() or "4bit"
+DIR = Path(declared.value(declared.SINGGUARD_DIR))
+QUANT = declared.value(declared.SINGGUARD_QUANT)
 if QUANT not in ("4bit", "bf16"):
-    raise SystemExit(f"SINGGUARD_QUANT must be 4bit or bf16, got {QUANT!r}")
+    raise SystemExit(f"{declared.SINGGUARD_QUANT.name} must be 4bit or bf16, got {QUANT!r}")
 MAX_NEW = {
-    "fast": _int_env("SINGGUARD_MAX_NEW_TOKENS_FAST", 256),
-    "fast-slow": _int_env("SINGGUARD_MAX_NEW_TOKENS", 2048),
-    "slow": _int_env("SINGGUARD_MAX_NEW_TOKENS", 2048),
+    "fast": _positive(declared.SINGGUARD_MAX_NEW_TOKENS_FAST),
+    "fast-slow": _positive(declared.SINGGUARD_MAX_NEW_TOKENS),
+    "slow": _positive(declared.SINGGUARD_MAX_NEW_TOKENS),
 }
 # For trying slow or cascade from a client that can only ask for fast or fast-slow.
-FORCE_THINKING = os.environ.get("SINGGUARD_FORCE_THINKING", "").strip() or None
+FORCE_THINKING = declared.SINGGUARD_FORCE_THINKING.get()
 if FORCE_THINKING is not None and FORCE_THINKING not in guard.THINKING:
-    raise SystemExit(f"SINGGUARD_FORCE_THINKING must be one of {', '.join(guard.THINKING)}, got {FORCE_THINKING!r}")
+    raise SystemExit(
+        f"{declared.SINGGUARD_FORCE_THINKING.name} must be one of {', '.join(guard.THINKING)}, got {FORCE_THINKING!r}"
+    )
 
 # The lease's footprint, as images/singguard/gpu-tenant.yaml declares it for 4-bit (tests keep the two equal): the whole
 # check (weights, a 1536 px image and a 2048-token write-up) and the part that stays loaded after it. bf16 is larger.
@@ -154,7 +153,7 @@ def weights(base: Path = DIR) -> Path:
 
             resident.log.info("fetching %s@%s into %s", MODEL_ID, REVISION, root)
             # HF_TOKEN from the environment or the suite file, handed to this one fetch rather than copied into os.environ.
-            token = settings.get("HF_TOKEN") or None
+            token = declared.HF_TOKEN.get()
             snapshot_download(MODEL_ID, revision=REVISION, local_dir=root, allow_patterns=list(FILES), token=token)
             bad = verify(root)
             if bad:

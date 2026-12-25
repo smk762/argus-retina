@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r /tmp/requirements.txt
 
 # No weights in the image: 8.9 GB would make every pull and CI build carry them. On its first load the server fetches
-# them at a pinned Hub commit into SINGGUARD_DIR (mount a volume there) and checks each file's sha256 (pinned in
+# them at a pinned Hub commit into /models/singguard (mount a volume there) and checks each file's sha256 (pinned in
 # src/argus_retina/singguard.py) before loading; later loads need no network.
 ARG VERSION=0.0.0+docker
 ARG COMMIT=
@@ -36,8 +36,6 @@ ENV PYTHONUNBUFFERED=1 \
     HOME=/tmp \
     HF_HOME=/tmp/hf \
     HF_HUB_DISABLE_TELEMETRY=1 \
-    SINGGUARD_DIR=/models/singguard \
-    SINGGUARD_QUANT=4bit \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-singguard" \
       org.opencontainers.image.description="SingGuard-4b behind argus-retina's /api/guard/check, /health and /admin routes (GPU; weights fetched to a volume)" \

@@ -36,7 +36,6 @@ ENV PYTHONUNBUFFERED=1 \
     HOME=/tmp \
     TORCH_HOME=/tmp/torch \
     HF_HUB_OFFLINE=1 \
-    SYNTHETIC_MODEL=/models/synthetic/model.safetensors \
     ARGUS_RETINA_COMMIT=${COMMIT}
 LABEL org.opencontainers.image.title="argus-retina-synthetic" \
       org.opencontainers.image.description="Community Forensics ViT-S/16 behind POST /synthetic and /health: a generated-image probability" \
