@@ -195,3 +195,23 @@ def test_a_setting_without_a_default_is_not_read_as_text(monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     with pytest.raises(LookupError, match="HF_TOKEN"):
         declared.value(declared.HF_TOKEN)
+
+
+def test_composes_host_paths_in_the_suite_file_are_not_the_containers(tmp_path):
+    """INSIGHTFACE_ROOT and MIVOLO_MODEL are what compose mounts from the host. Faces reads the suite file too."""
+    suite = tmp_path / "suite.env"
+    suite.write_text("INSIGHTFACE_ROOT=/srv/host/insightface\nMIVOLO_MODEL=/srv/host/mivolo.onnx\n")
+    suite.chmod(0o600)
+    paths = {name: DEFAULTS["faces"][name] for name in ("ROOT", "MIVOLO")}
+    assert read("faces", list(paths), {"ARGUS_ENV_FILE": str(suite)}) == paths
+    suite.write_text("INSIGHTFACE_ROOT=/srv/host/insightface\nARGUS_RETINA_INSIGHTFACE_ROOT=/in/container\n")
+    assert read("faces", ["ROOT"], {"ARGUS_ENV_FILE": str(suite)}) == {"ROOT": "/in/container"}
+
+
+def test_compose_passes_the_lock_and_plain_http_switches_to_both_gpu_servers():
+    """Set in .env, as the README says, they do nothing unless compose hands them on."""
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    for service in ("singguard", "faces"):
+        env = services[service]["environment"]
+        for name in ("ARGUS_GPU_ALLOW_OPEN_LOCK_DIR", "ARGUS_PLAIN_HTTP_KEY_HOSTS"):
+            assert f"{name}=${{{name}:-}}" in env

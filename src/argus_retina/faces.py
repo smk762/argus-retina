@@ -17,8 +17,8 @@ Runtime does not hand it back on unload: argus-iris should stop the container to
 from __future__ import annotations
 
 import gc
-import os
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +34,9 @@ from argus_retina.sidecar import (
     UnreadableImage,
     configure_logging,
     create_app,
-    decode_bgr,
+    decode_all,
     form_images,
+    lock_warning,
     upload_form,
 )
 
@@ -56,9 +57,9 @@ MODEL_MB = 1000
 _RIGHT_EYE = (36, 37, 38, 39, 40, 41)
 _LEFT_EYE = (42, 43, 44, 45, 46, 47)
 
-ROOT = Path(declared.value(declared.INSIGHTFACE_ROOT))
+ROOT = Path(declared.container_path(declared.INSIGHTFACE_ROOT))
 PACK = declared.value(declared.FACES_PACK)
-MIVOLO = Path(declared.value(declared.MIVOLO_MODEL))
+MIVOLO = Path(declared.container_path(declared.MIVOLO_MODEL))
 DET_THRESH = float(declared.value(declared.FACES_DET_THRESH))
 GPU_MEM_LIMIT_MB = int(declared.value(declared.FACES_GPU_MEM_LIMIT_MB))
 
@@ -246,7 +247,7 @@ def apply_mivolo(records: list[dict[str, Any]], output: Any, idx: list[int]) -> 
         records[i]["age_years"] = years
 
 
-def detect(models: Any, frames: list[np.ndarray]) -> list[list[dict[str, Any]]]:
+def detect(models: Any, frames: Iterable[np.ndarray]) -> list[list[dict[str, Any]]]:
     """Faces for each decoded frame, in order. ``models`` is the ``(insightface app, mivolo session)`` pair ``load``
     built."""
     app, session = models
@@ -320,37 +321,6 @@ def release() -> None:
     gc.collect()
 
 
-def lock_warning(env: Any = os.environ) -> str | None:
-    """Why the GPU lease's lock-file fallback would fail here, or None. Same constraint as SingGuard (#20)."""
-    # cortex's choice: ARGUS_GPU_COORDINATOR, else the broker when ARGUS_GPU_BROKER_URL is set.
-    url = env.get("ARGUS_GPU_BROKER_URL", "").strip()
-    coordinator = env.get("ARGUS_GPU_COORDINATOR", "").strip().lower() or ("broker" if url else "none")
-    fallback = env.get("ARGUS_GPU_BROKER_FALLBACK", "lease").strip().lower() or "lease"
-    if coordinator != "lease" and not (coordinator == "broker" and fallback == "lease"):
-        return None
-    path = env.get("ARGUS_GPU_LEASE_PATH", "").strip()
-    if not path:
-        from argus_cortex.gpu import default_lock_path  # noqa: PLC0415 - in the faces image
-
-        path = default_lock_path()
-    lock = Path(path)
-    if lock.exists():
-        if os.access(lock, os.R_OK | os.W_OK):
-            return None
-        problem = "can't be opened"
-    else:
-        # The lease makes a missing directory, so what has to be writable is the nearest one that is there.
-        there = next((d for d in lock.parents if d.exists()), lock.parent)
-        if os.access(there, os.W_OK | os.X_OK):
-            return None
-        fault = "isn't writable" if there == lock.parent else "is missing"
-        problem = f"can't be created (its directory {fault})"
-    return (
-        f"the GPU lease lock {lock} {problem} by uid {os.getuid()}, so a lease that falls back to it will be refused: "
-        "make the host's ARGUS_GPU_LOCK_DIR root:argus mode 2770 and join group 8120 (see the README)"
-    )
-
-
 resident = Resident(
     "Faces",
     load,
@@ -379,9 +349,11 @@ async def faces_route(request: Request) -> dict[str, Any]:
         images = await form_images(form)
     if not images:
         raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")
+    # One request at a time from here on, so only one holds decoded frames. /admin/unload counts those waiting as busy.
+    await resident.admission.acquire()
     try:
         # Decode before the GPU lease: an unreadable part is a 422 without taking a lease or loading the model.
-        frames = await run_in_threadpool(lambda: [decode_bgr(data) for data in images])
+        frames = await run_in_threadpool(decode_all, images)
         found = await run_in_threadpool(resident.run, lambda models: detect(models, frames))
     except UnreadableImage as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -390,6 +362,8 @@ async def faces_route(request: Request) -> dict[str, Any]:
     except Exception as exc:
         resident.log.exception("faces detect failed")
         raise HTTPException(status_code=500, detail="Faces detect failed") from exc
+    finally:
+        resident.admission.release()
     return {"schema": SCHEMA, "faces": found, "success": True}
 
 

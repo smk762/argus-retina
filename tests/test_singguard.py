@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import importlib
 import io
 import os
 import sys
@@ -381,7 +382,7 @@ def test_an_unwritable_lock_dir_is_named_at_startup(tmp_path, env, warned):
         warning = singguard.lock_warning({**env, "ARGUS_GPU_LEASE_PATH": str(locked / "argus-gpu.lock")})
         assert (warning is not None) is warned
         if warned:
-            assert str(locked / "argus-gpu.lock") in warning and "2770" in warning
+            assert str(locked / "argus-gpu.lock") in warning and "3770" in warning
     finally:
         locked.chmod(0o755)
 
@@ -410,3 +411,108 @@ def test_a_writable_lock_dir_or_an_existing_lock_file_is_fine(tmp_path):
     assert singguard.lock_warning(env) is None
     (tmp_path / "argus-gpu.lock").touch(mode=0o666)
     assert singguard.lock_warning(env) is None
+
+
+@pytest.mark.parametrize("module", ["singguard", "faces"])
+def test_a_lock_dir_every_user_can_write_is_named_at_startup(tmp_path, module):
+    """cortex refuses every lease there, even when the lock file is already in it, unless the cutover switch is on."""
+    warn = importlib.import_module(f"argus_retina.{module}").lock_warning
+    lock = tmp_path / "open" / "argus-gpu.lock"
+    lock.parent.mkdir()
+    lock.parent.chmod(0o1777)
+    env = {"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(lock)}
+    for _ in range(2):
+        warning = warn(env)
+        assert warning is not None and str(lock) in warning and "every local user" in warning
+        assert warn({**env, "ARGUS_GPU_ALLOW_OPEN_LOCK_DIR": "1"}) is None
+        lock.touch()
+    assert warn({}) is None  # no leases, nothing to say
+
+
+def test_unchanged_weights_are_hashed_once_per_process(pinned, tmp_path, monkeypatch):
+    """A reload after /admin/unload holds the GPU lease, so it must not read 8.9 GB again."""
+    from argus_cortex import hashing
+
+    root = singguard.weights(tmp_path)
+    hashed = []
+    real = hashing.sha256_file
+    monkeypatch.setattr(hashing, "sha256_file", lambda path, **kw: hashed.append(path.name) or real(path, **kw))
+    assert singguard.weights(tmp_path) == root and hashed == []
+    (root / "config.json").write_bytes(b"[]")
+    singguard.weights(tmp_path)
+    assert set(hashed) == {"config.json"} | set(singguard.FILES)  # the changed one, then what the fetch wrote
+
+
+def test_verified_weights_load_from_a_volume_that_cant_be_written(pinned, tmp_path):
+    _, downloads = pinned
+    root = singguard.weights(tmp_path)
+    (root / singguard.VERIFIED).unlink()  # pre-seeded by hand: no marker, and none can be left
+    (tmp_path / ".fetch.lock").unlink()
+    root.chmod(0o555)
+    tmp_path.chmod(0o555)
+    try:
+        if os.access(root, os.W_OK):
+            pytest.skip("running as root: every directory is writable")
+        assert singguard.weights(tmp_path) == root and len(downloads) == 1
+    finally:
+        tmp_path.chmod(0o755)
+        root.chmod(0o755)
+
+
+def test_symlinked_weights_are_followed_and_a_bad_link_is_replaced_not_its_target(pinned, tmp_path):
+    """As a volume seeded from a Hub cache has them. The sha256 decides, wherever the link points."""
+    _, downloads = pinned
+    blobs, base = tmp_path / "blobs", tmp_path / "volume"
+    root = base / singguard.REVISION
+    blobs.mkdir()
+    root.mkdir(parents=True)
+    for name, data in (("config.json", b"{}"), ("model.safetensors", b"weights")):
+        (blobs / name).write_bytes(data)
+        (root / name).symlink_to(blobs / name)
+    assert singguard.weights(base) == root and downloads == []
+    (blobs / "config.json").write_bytes(b"damaged")
+    assert singguard.weights(base) == root and len(downloads) == 1
+    assert (blobs / "config.json").read_bytes() == b"damaged" and not (root / "config.json").is_symlink()
+
+
+def test_bad_files_are_gone_before_the_fetch(pinned, tmp_path, monkeypatch):
+    """huggingface_hub returns a file that is there unchecked when its own record matches, so none may be left."""
+    root = singguard.weights(tmp_path)
+    (root / "model.safetensors").write_bytes(b"rotten")
+    hub = sys.modules["huggingface_hub"]
+    real, there = hub.snapshot_download, []
+
+    def keeps_what_is_there(*args, **kwargs):
+        there.extend(name for name in singguard.FILES if (root / name).exists())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(hub, "snapshot_download", keeps_what_is_there)
+    keeps_what_is_there.tokens = real.tokens
+    singguard.weights(tmp_path)
+    assert there == ["config.json"]
+
+
+def test_an_oversized_check_body_is_a_413_before_it_is_read_whole(monkeypatch):
+    """image_base64's own limit is checked only after the JSON has been read and parsed."""
+    from argus_retina import sidecar
+
+    monkeypatch.setattr(singguard, "check", lambda *_: pytest.fail("the check ran"))
+    sent = 0
+
+    def body():
+        nonlocal sent
+        yield b'{"image_base64": "'
+        for _ in range(singguard.MAX_BODY_BYTES // (1 << 20) + 2):
+            sent += 1
+            yield b"A" * (1 << 20)
+        yield b'"}'
+
+    r = TestClient(singguard.app).post("/api/guard/check", content=body(), headers={"content-type": "application/json"})
+    assert r.status_code == 413 and str(singguard.MAX_BODY_BYTES) in r.json()["detail"]
+    assert sidecar.MAX_BODY_BYTES != singguard.MAX_BODY_BYTES
+
+
+def test_the_body_cap_admits_every_text_and_image_at_its_own_limit():
+    """The largest request the fields allow, each character of text escaped as a surrogate pair."""
+    text = 12 * singguard.MAX_TEXT
+    assert singguard.guard.MAX_ENCODED_CHARS + text * (singguard.MAX_TURNS + 2) < singguard.MAX_BODY_BYTES
