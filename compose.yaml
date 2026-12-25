@@ -117,6 +117,8 @@ services:
       - ARGUS_GPU_BROKER_FALLBACK=${ARGUS_GPU_BROKER_FALLBACK:-lease}
       - ARGUS_GPU_LEASE_PATH=/run/argus-gpu/argus-gpu.lock
       - ARGUS_GPU_LEASE_TIMEOUT_S=${ARGUS_GPU_LEASE_TIMEOUT_S:-300}
+      - ARGUS_GPU_ALLOW_OPEN_LOCK_DIR=${ARGUS_GPU_ALLOW_OPEN_LOCK_DIR:-}
+      - ARGUS_PLAIN_HTTP_KEY_HOSTS=${ARGUS_PLAIN_HTTP_KEY_HOSTS:-}
     # The suite file (argus_cortex.settings, argus-cortex ADR-0009): the broker URL and token and ARGUS_ADMIN_TOKEN,
     # written once for the host instead of in each repo's .env. Not HF_TOKEN: faces can read the suite file too, so
     # give the token to singguard alone in a compose override (README, #68; argus-cortex ADR-0013). The host file is /etc/argus/suite.env, owned
@@ -131,7 +133,8 @@ services:
       - ${ARGUS_SUITE_DIR:-/etc/argus}:/etc/argus:ro
       - singguard_weights:/models/singguard
       # The host lock every argus GPU service shares, for when the broker can't be reached: /run/argus-gpu,
-      # root:argus 2770 (argus-cortex ADR-0014), reached through group 8120 above; see the README.
+      # root:argus 3770 (argus-cortex ADR-0014), reached through group 8120 above; see the README. Rootless Docker
+      # and Docker Desktop can't make it, as with /etc/argus: set ARGUS_GPU_LOCK_DIR to a directory that exists.
       - ${ARGUS_GPU_LOCK_DIR:-/run/argus-gpu}:/run/argus-gpu
     gpus: all
     ports:
@@ -162,6 +165,8 @@ services:
       - ARGUS_GPU_BROKER_FALLBACK=${ARGUS_GPU_BROKER_FALLBACK:-lease}
       - ARGUS_GPU_LEASE_PATH=/run/argus-gpu/argus-gpu.lock
       - ARGUS_GPU_LEASE_TIMEOUT_S=${ARGUS_GPU_LEASE_TIMEOUT_S:-300}
+      - ARGUS_GPU_ALLOW_OPEN_LOCK_DIR=${ARGUS_GPU_ALLOW_OPEN_LOCK_DIR:-}
+      - ARGUS_PLAIN_HTTP_KEY_HOSTS=${ARGUS_PLAIN_HTTP_KEY_HOSTS:-}
     group_add:
       - "8120"  # the suite file's group, as for singguard above
     volumes:

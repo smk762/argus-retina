@@ -23,22 +23,21 @@ from __future__ import annotations
 import fcntl
 import gc
 import json
-import os
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
 from argus_cortex import settings
-from argus_cortex.fs import safe_join
-from argus_cortex.hashing import sha256_file
+from argus_cortex.fs import PathRefused
+from argus_cortex.hashing import sha256_cached
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from argus_retina import declared, guard
-from argus_retina.sidecar import NotReady, Resident, configure_logging, create_app
+from argus_retina.sidecar import NotReady, Resident, capped_route, configure_logging, create_app, lock_warning
 
 MODEL_ID = "inclusionAI/SingGuard-4b"  # was inclusionAI/Sing-Guard-4b; the old name redirects
 # The Hub commit (head since 2026-06-23, as argus-cull pinned it) and each file's sha256 at it. The files are what
@@ -97,6 +96,9 @@ FOOTPRINT_MB = {"4bit": (6000, 3600), "bf16": (12000, 9000)}
 # Text bounds: every character is prompt tokens on the GPU. A policy runs to a few thousand characters.
 MAX_TEXT = 32_768
 MAX_TURNS = 32
+# The whole JSON body, counted as it arrives. The image's base64, and room for every text at its bound with each character
+# written as a \u escape (12 bytes for an emoji).
+MAX_BODY_BYTES = guard.MAX_ENCODED_CHARS + 12 * MAX_TEXT * (MAX_TURNS + 2) + 1024 * 1024
 
 
 # --- weights -------------------------------------------------------------------------------------------------------
@@ -106,12 +108,27 @@ def _manifest() -> str:
     return json.dumps({"repo": MODEL_ID, "revision": REVISION, "files": FILES}, sort_keys=True)
 
 
+def _pinned(root: Path, name: str) -> Path:
+    """Where the pinned file *name* is: directly in *root*, or ``PathRefused``.
+
+    A symlink there is left unresolved. A volume seeded from a Hub cache links each file to a blob elsewhere, and the
+    sha256 decides whether what it points at is used; removing a bad one removes the link, not its target.
+    """
+    if Path(name).name != name:
+        raise PathRefused("weights file: is not a plain file name")
+    return root / name
+
+
 def verify(root: Path) -> list[str]:
-    """The pinned files under *root* that are missing or don't match their sha256."""
+    """The pinned files under *root* that are missing or don't match their sha256.
+
+    A file is hashed once per process while its inode, size and times stay the same, so a reload after an unload,
+    which holds the GPU lease, doesn't read 8.9 GB again.
+    """
     bad = []
     for name, want in FILES.items():
-        path = safe_join(root, name)
-        if not path.is_file() or sha256_file(path, chunk_size=8 << 20) != want:
+        path = _pinned(root, name)
+        if not path.is_file() or sha256_cached(path) != want:
             bad.append(name)
     return bad
 
@@ -132,37 +149,53 @@ def _serialize_fetch(base: Path) -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def _record(root: Path) -> None:
+    """Leave the marker that says which pin was checked. Best effort: the files are good without it."""
+    marker, manifest = root / VERIFIED, _manifest()
+    try:
+        if not marker.is_file() or marker.read_text() != manifest:
+            marker.write_text(manifest)
+    except OSError as exc:
+        resident.log.info("could not record the verified weights in %s: %s", marker, exc)
+
+
 def weights(base: Path = DIR) -> Path:
     """The pinned SingGuard files, checked: from *base* when they match, else fetched into it first.
 
-    The marker records which pin was checked. The bytes are hashed on every call, so a file changed after that
-    check is fetched again rather than loaded. Raises RuntimeError when a file still doesn't match after fetching
-    (the bad files are removed, so the next load fetches them again). Concurrent callers on the same *base* wait
-    for the one in progress, so a verify never sees another's half-written download.
+    The marker records which pin was checked; it is not the check. A file changed since it was hashed is hashed again,
+    and fetched again if it no longer matches. Files that match need no write access, so the volume can be read-only.
+    Raises RuntimeError when a file still doesn't match after fetching (the bad files are removed, so the next load
+    fetches them again). A caller that finds a file missing or bad, another's half-written download included, waits
+    for the fetch in progress and checks again.
     """
+    root = base / REVISION
+    if not verify(root):
+        _record(root)
+        return root
     with _serialize_fetch(base):
-        root = base / REVISION
-        marker = root / VERIFIED
-        manifest = _manifest()
-        # A matching marker is not the check: anything that can write the volume can change a file and leave the marker.
         bad = verify(root)
-        if marker.is_file() and marker.read_text() == manifest and not bad:
-            return root
         if bad:
             from huggingface_hub import snapshot_download  # noqa: PLC0415 - in the singguard image
 
+            # First, because huggingface_hub keeps a file that is there when its own record says it is current.
+            _remove(root, bad)
             resident.log.info("fetching %s@%s into %s", MODEL_ID, REVISION, root)
             # HF_TOKEN from the environment or the suite file, handed to this one fetch rather than copied into os.environ.
             token = declared.HF_TOKEN.get()
             snapshot_download(MODEL_ID, revision=REVISION, local_dir=root, allow_patterns=list(FILES), token=token)
             bad = verify(root)
             if bad:
-                for name in bad:
-                    safe_join(root, name).unlink(missing_ok=True)
-                marker.unlink(missing_ok=True)
+                _remove(root, bad)
                 raise RuntimeError(f"{MODEL_ID}@{REVISION[:7]}: sha256 mismatch for {', '.join(bad)}")
-        marker.write_text(manifest)
+        _record(root)
         return root
+
+
+def _remove(root: Path, names: list[str]) -> None:
+    """Remove the named weights files, and the marker that vouched for them."""
+    for name in names:
+        _pinned(root, name).unlink(missing_ok=True)
+    (root / VERIFIED).unlink(missing_ok=True)
 
 
 # --- the model -----------------------------------------------------------------------------------------------------
@@ -233,42 +266,6 @@ def lease() -> Any:
     vram_mb, model_mb = FOOTPRINT_MB[QUANT]
     return coordinator().lease(
         caller="argus-retina-singguard", min_vram_mb=vram_mb, model_mb=model_mb, kind="guard", priority="interactive"
-    )
-
-
-def lock_warning(env: Mapping[str, str] = os.environ) -> str | None:
-    """Why the GPU lease's lock-file fallback would fail here, or None.
-
-    The image runs as a non-root user, and Docker creates a missing bind-mount directory as root, mode 755, so the
-    first lease that falls back to the host lock (the broker unreachable, say after a reboot) is refused. Said once
-    at startup, naming the path, rather than only in the 503 of a later check (argus-retina#20).
-    """
-    # cortex's choice: ARGUS_GPU_COORDINATOR, else the broker when ARGUS_GPU_BROKER_URL is set.
-    url = env.get("ARGUS_GPU_BROKER_URL", "").strip()
-    coordinator = env.get("ARGUS_GPU_COORDINATOR", "").strip().lower() or ("broker" if url else "none")
-    fallback = env.get("ARGUS_GPU_BROKER_FALLBACK", "lease").strip().lower() or "lease"
-    if coordinator != "lease" and not (coordinator == "broker" and fallback == "lease"):
-        return None
-    path = env.get("ARGUS_GPU_LEASE_PATH", "").strip()
-    if not path:
-        from argus_cortex.gpu import default_lock_path  # noqa: PLC0415 - in the singguard image
-
-        path = default_lock_path()
-    lock = Path(path)
-    if lock.exists():
-        if os.access(lock, os.R_OK | os.W_OK):
-            return None
-        problem = "can't be opened"
-    else:
-        # The lease makes a missing directory, so what has to be writable is the nearest one that is there.
-        there = next((d for d in lock.parents if d.exists()), lock.parent)
-        if os.access(there, os.W_OK | os.X_OK):
-            return None
-        fault = "isn't writable" if there == lock.parent else "is missing"
-        problem = f"can't be created (its directory {fault})"
-    return (
-        f"the GPU lease lock {lock} {problem} by uid {os.getuid()}, so a lease that falls back to it will be refused: "
-        "make the host's ARGUS_GPU_LOCK_DIR root:argus mode 2770 and join group 8120 (see the README)"
     )
 
 
@@ -397,4 +394,4 @@ if (_lock_problem := lock_warning(settings.environ)) is not None:
     resident.log.warning("%s", _lock_problem)
 app = create_app(resident, infer=False, coordinator=coordinator)
 # A sync route: FastAPI runs it on the threadpool, so a generation never blocks /health on the event loop.
-app.add_api_route("/api/guard/check", check, methods=["POST"])
+app.router.add_api_route("/api/guard/check", check, methods=["POST"], route_class_override=capped_route(MAX_BODY_BYTES))

@@ -18,7 +18,7 @@ from argus_retina.faces import (
     mivolo_batch,
     xyxy_to_xywh,
 )
-from argus_retina.sidecar import Resident
+from argus_retina.sidecar import Busy, Resident
 
 
 def png() -> bytes:
@@ -141,3 +141,61 @@ def test_a_missing_lock_dir_that_cant_be_made_is_reported_as_missing(tmp_path):
         assert warning is not None and "is missing" in warning and "isn't writable" not in warning
     finally:
         locked.chmod(0o755)
+
+
+def test_a_batch_holds_no_more_decoded_pixels_than_one_image_may_have(monkeypatch):
+    """Small files can unpack into many large frames, so those past the budget are decoded again in their turn."""
+    from argus_retina import sidecar
+
+    monkeypatch.setattr(sidecar, "MAX_PIXELS", 100)  # png() is 48 pixels: two fit
+    decoded = []
+    real = sidecar.decode_bgr
+    monkeypatch.setattr(sidecar, "decode_bgr", lambda data: decoded.append(1) or real(data))
+    frames = sidecar.decode_all([png()] * 5)
+    assert len(decoded) == 5  # each checked before any is used
+    assert [f.shape for f in frames] == [(8, 6, 3)] * 5
+    assert len(decoded) == 8  # the last three again, one at a time
+    with pytest.raises(sidecar.UnreadableImage):
+        sidecar.decode_all([png(), b"not an image"])  # at once, not when it is reached
+
+
+def test_only_one_faces_request_decodes_at_a_time_and_a_waiting_one_is_busy(monkeypatch):
+    import threading
+
+    import argus_retina.faces as faces
+
+    resident = Resident("Faces", lambda: object(), {"model": "buffalo_l"}, device="gpu")
+    resident.load()
+    entered, go, decodes = threading.Event(), threading.Event(), []
+    real = faces.decode_all
+
+    def slow(images):
+        decodes.append(1)
+        entered.set()
+        assert go.wait(10)
+        return real(images)
+
+    monkeypatch.setattr(faces, "resident", resident)
+    monkeypatch.setattr(faces, "decode_all", slow)
+    monkeypatch.setattr(faces, "detect", lambda _models, frames: [[] for _ in frames])
+    codes = []
+    with TestClient(faces.app) as client:
+
+        def post():
+            codes.append(client.post("/faces", files=[("f1", ("a.png", png(), "image/png"))]).status_code)
+
+        threads = [threading.Thread(target=post) for _ in range(2)]
+        for t in threads:
+            t.start()
+        assert entered.wait(10)
+        for _ in range(200):
+            if resident.admission.in_flight() == 2:
+                break
+            threading.Event().wait(0.02)
+        assert resident.admission.in_flight() == 2 and len(decodes) == 1
+        with pytest.raises(Busy):
+            resident.unload()
+        go.set()
+        for t in threads:
+            t.join(10)
+    assert codes == [200, 200] and resident.admission.in_flight() == 0

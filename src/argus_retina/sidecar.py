@@ -4,7 +4,7 @@
 ``{"prediction": [[{"class", "score", "box": [x, y, w, h]}, ...], ...], "success": true}``, one list per image
 in field order. ``argus_cortex.moderation`` parses it. Every multipart route answers 413 to more than
 ``MAX_IMAGE_PARTS`` file parts, a part over ``MAX_PART_BYTES``, images over ``MAX_UPLOAD_BYTES`` together, or a
-request body over ``MAX_BODY_BYTES``.
+request body over ``MAX_BODY_BYTES``; a JSON route caps its body with ``capped_route``.
 
 ``GET /health`` answers argus-cortex's ``ResidentHealth`` (``model_state``, ``busy``, ``idle_s``), plus what the
 image runs (``model`` and whatever else it names, e.g. ``resolution``, which ``NudeNetClient.info()`` reads), and
@@ -41,11 +41,13 @@ import heapq
 import itertools
 import logging
 import os
+import stat
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from pathlib import Path
 from typing import Any, Literal
 
 from argus_cortex.gpu_wire import PRIORITY_CLASSES, RESIDENT_VERSION
@@ -53,6 +55,7 @@ from argus_cortex.service import DependencyCheck, install_health
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 import argus_retina
 from argus_retina import declared
@@ -64,9 +67,12 @@ __all__ = [
     "NotReady",
     "Resident",
     "UnreadableImage",
+    "capped_route",
     "create_app",
+    "decode_all",
     "decode_bgr",
     "form_images",
+    "lock_warning",
     "upload_form",
 ]
 
@@ -260,23 +266,43 @@ class NotReady(RuntimeError):
     """The model is loading or failed to load (503)."""
 
 
-def upload_form(request: Request) -> Any:
-    """``request.form()`` with the body capped at ``MAX_BODY_BYTES``: 413 before the rest is read.
-
-    Starlette parses the whole body before ``form_images`` sees a part, keeping text fields in memory and spooling
-    large files to disk with no total limit, so the part caps alone don't bound an upload.
-    """
+def capped(request: Request, limit: int) -> Request:
+    """*request* with its body refused (413) once more than *limit* bytes arrive, before the rest is read."""
     received = 0
 
     async def receive() -> Any:
         nonlocal received
         message = await request.receive()
         received += len(message.get("body", b""))
-        if received > MAX_BODY_BYTES:
-            raise HTTPException(status_code=413, detail=f"request body over {MAX_BODY_BYTES} bytes")
+        if received > limit:
+            raise HTTPException(status_code=413, detail=f"request body over {limit} bytes")
         return message
 
-    return Request(request.scope, receive).form()
+    return Request(request.scope, receive)
+
+
+def upload_form(request: Request) -> Any:
+    """``request.form()`` with the body capped at ``MAX_BODY_BYTES``: 413 before the rest is read.
+
+    Starlette parses the whole body before ``form_images`` sees a part, keeping text fields in memory and spooling
+    large files to disk with no total limit, so the part caps alone don't bound an upload.
+    """
+    return capped(request, MAX_BODY_BYTES).form()
+
+
+def capped_route(limit: int) -> type[APIRoute]:
+    """A route class (``route_class_override``) for a JSON route, whose body FastAPI would otherwise read whole."""
+
+    class CappedRoute(APIRoute):
+        def get_route_handler(self) -> Callable[[Request], Any]:
+            handler = super().get_route_handler()
+
+            async def handle(request: Request) -> Any:
+                return await handler(capped(request, limit))
+
+            return handle
+
+    return CappedRoute
 
 
 async def _read_part(item: Any, limit: int) -> bytes:
@@ -343,6 +369,23 @@ def decode_bgr(data: bytes) -> Any:
     if mat.shape[0] * mat.shape[1] > MAX_PIXELS:
         raise UnreadableImage(f"image over {MAX_PIXELS} pixels")
     return mat
+
+
+def decode_all(images: list[bytes]) -> Iterator[Any]:
+    """Every image decoded once now, so an unreadable one raises here; then the frames, one at a time, in order.
+
+    The frames kept hold at most ``MAX_PIXELS`` between them. One past that is dropped after its check and decoded
+    again when its turn comes, so a batch of small files can't unpack into many times one image's memory.
+    """
+    kept: list[Any] = []
+    room = MAX_PIXELS
+    for data in images:
+        frame = decode_bgr(data)
+        pixels = frame.shape[0] * frame.shape[1]
+        kept.append(frame if pixels <= room else None)
+        if pixels <= room:
+            room -= pixels
+    return (decode_bgr(data) if frame is None else frame for data, frame in zip(images, kept, strict=True))
 
 
 class Resident:
@@ -729,6 +772,46 @@ def listen_host() -> str:
         return host
     # uvicorn's own variable, read where uvicorn reads it: a value only the suite file holds would not be its address.
     return os.environ.get("UVICORN_HOST", "0.0.0.0")
+
+
+def lock_warning(env: Mapping[str, str] = os.environ) -> str | None:
+    """Why the GPU lease's lock-file fallback would fail here, or None.
+
+    The GPU images run as a non-root user, and Docker creates a missing bind-mount directory as root, mode 755, so the
+    first lease that falls back to the host lock (the broker unreachable, say after a reboot) is refused. So is every
+    lease in a directory any user can write (cortex 0.21 on). Said once at startup, naming the path, rather than only
+    in the 503 of a later check (argus-retina#20).
+    """
+    # cortex's choice: ARGUS_GPU_COORDINATOR, else the broker when ARGUS_GPU_BROKER_URL is set.
+    url = env.get("ARGUS_GPU_BROKER_URL", "").strip()
+    coordinator = env.get("ARGUS_GPU_COORDINATOR", "").strip().lower() or ("broker" if url else "none")
+    fallback = env.get("ARGUS_GPU_BROKER_FALLBACK", "lease").strip().lower() or "lease"
+    if coordinator != "lease" and not (coordinator == "broker" and fallback == "lease"):
+        return None
+    path = env.get("ARGUS_GPU_LEASE_PATH", "").strip()
+    if not path:
+        from argus_cortex.gpu import default_lock_path  # noqa: PLC0415 - in the GPU images
+
+        path = default_lock_path()
+    lock = Path(path)
+    allowed = env.get("ARGUS_GPU_ALLOW_OPEN_LOCK_DIR", "").strip().lower() in ("1", "true", "yes", "on")
+    if not allowed and lock.parent.is_dir() and lock.parent.stat().st_mode & stat.S_IWOTH:
+        problem = "is in a directory every local user can write"
+    elif lock.exists():
+        if os.access(lock, os.R_OK | os.W_OK):
+            return None
+        problem = f"can't be opened by uid {os.getuid()}"
+    else:
+        # The lease makes a missing directory, so what has to be writable is the nearest one that is there.
+        there = next((d for d in lock.parents if d.exists()), lock.parent)
+        if os.access(there, os.W_OK | os.X_OK):
+            return None
+        fault = "isn't writable" if there == lock.parent else "is missing"
+        problem = f"can't be created by uid {os.getuid()} (its directory {fault})"
+    return (
+        f"the GPU lease lock {lock} {problem}, so a lease that falls back to it will be refused: "
+        "make the host's ARGUS_GPU_LOCK_DIR root:argus mode 3770 and join group 8120 (see the README)"
+    )
 
 
 def warn_if_admin_open(log: logging.Logger) -> bool:

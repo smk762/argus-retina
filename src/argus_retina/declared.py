@@ -43,6 +43,17 @@ def value(setting: Setting) -> str:
     return found
 
 
+def container_path(setting: Setting) -> str:
+    """The value of a path whose old name is also compose's name for the host path it mounts there.
+
+    The old name counts only from the container's own environment. In the suite file, which a host's services share, it
+    is the host's path, which doesn't exist in the container.
+    """
+    if setting.source() in {f"file:{alias}" for alias in setting.aliases}:
+        return setting.default or ""
+    return value(setting)
+
+
 MAX_PIXELS = _retina(
     "MAX_PIXELS",
     "The largest image a server decodes, in pixels. The default, 2**27, admits a 108 MP phone photo.",
@@ -238,6 +249,21 @@ GPU_LEASE_TIMEOUT_S = Setting(
     "ARGUS_GPU_LEASE_TIMEOUT_S", "Seconds to wait for a lease.", example="300", section=_SHARED
 )
 
+GPU_ALLOW_OPEN_LOCK_DIR = Setting(
+    "ARGUS_GPU_ALLOW_OPEN_LOCK_DIR",
+    "1 keeps a lock directory every local user can write (the old /tmp/argus-gpu) working, with a warning, while a\n"
+    "host's services move. Unset: a lease there is refused.",
+    example="1",
+    section=_SHARED,
+)
+PLAIN_HTTP_KEY_HOSTS = Setting(
+    "ARGUS_PLAIN_HTTP_KEY_HOSTS",
+    "host:port pairs, comma-separated, that may be sent a token over plain http. Unset: a broker on http:// counts as\n"
+    "unreachable.",
+    example="broker.example:8120",
+    section=_SHARED,
+)
+
 SETTINGS: tuple[Setting, ...] = (
     MAX_PIXELS,
     NUDENET_MODEL,
@@ -272,4 +298,6 @@ SETTINGS: tuple[Setting, ...] = (
     GPU_BROKER_FALLBACK,
     GPU_LEASE_PATH,
     GPU_LEASE_TIMEOUT_S,
+    GPU_ALLOW_OPEN_LOCK_DIR,
+    PLAIN_HTTP_KEY_HOSTS,
 )
