@@ -212,8 +212,8 @@ FACES_GPU_MEM_LIMIT_MB = _retina(
     section=_FACES,
 )
 
-# Cortex's names, shared across the suite, so not renamed. Cortex reads the ARGUS_GPU_* ones; lock_warning in singguard
-# and faces reads them too.
+# Cortex's names, shared across the suite, so not renamed. Cortex reads the ARGUS_GPU_* ones; sidecar.lock_warning
+# reads them too.
 ADMIN_TOKEN = Setting(
     "ARGUS_ADMIN_TOKEN",
     "Bearer token of /admin/unload, /admin/evict and /admin/wake. Unset, they answer 503.",

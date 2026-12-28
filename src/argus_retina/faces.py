@@ -17,7 +17,6 @@ Runtime does not hand it back on unload: argus-iris should stop the container to
 from __future__ import annotations
 
 import gc
-import threading
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -36,8 +35,8 @@ from argus_retina.sidecar import (
     create_app,
     decode_all,
     form_images,
+    host_coordinator,
     lock_warning,
-    upload_form,
 )
 
 SCHEMA = "argus-retina.faces/v1"
@@ -271,7 +270,7 @@ def load() -> Any:
     if not MIVOLO.is_file():
         raise FileNotFoundError(f"MiVOLO model not found: {MIVOLO}")
     import onnxruntime as ort  # noqa: PLC0415 - in the faces image
-    from insightface.app import FaceAnalysis  # noqa: PLC0415 - in the faces image
+    from insightface.app import FaceAnalysis  # noqa: PLC0415  # nosemgrep: insightface-import the faces server itself
 
     providers = _providers()
     app = FaceAnalysis(name=PACK, root=str(ROOT), providers=providers, allowed_modules=list(MODULES))
@@ -289,25 +288,9 @@ def load() -> Any:
     return app, session
 
 
-_coordinator: Any = None
-# The startup load's thread (the lease) and the lifespan (the registration) both ask for it: build it once.
-_coordinator_lock = threading.Lock()
-
-
-def coordinator() -> Any:
-    """The host's GPU coordinator, built once: the leases and the broker registration share it."""
-    global _coordinator
-    with _coordinator_lock:
-        if _coordinator is None:
-            from argus_cortex.gpu import coordinator_from_env  # noqa: PLC0415 - in the faces image
-
-            _coordinator = coordinator_from_env()
-        return _coordinator
-
-
 def lease() -> Any:
     """A ``faces`` lease from the host's GPU coordinator, built once."""
-    return coordinator().lease(
+    return host_coordinator().lease(
         caller="argus-retina-faces",
         min_vram_mb=VRAM_MB,
         model_mb=MODEL_MB,
@@ -339,13 +322,13 @@ configure_logging()
 # The suite file behind the environment, as cortex reads the same ARGUS_GPU_* settings (argus_cortex.settings).
 if (_lock_problem := lock_warning(settings.environ)) is not None:
     resident.log.warning("%s", _lock_problem)
-app = create_app(resident, infer=False, coordinator=coordinator)
+app = create_app(resident, infer=False, coordinator=host_coordinator)
 
 
 async def faces_route(request: Request) -> dict[str, Any]:
     if not resident.accepting:
         raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
-    async with upload_form(request) as form:
+    async with request.form() as form:
         images = await form_images(form)
     if not images:
         raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")

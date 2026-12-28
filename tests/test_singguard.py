@@ -23,7 +23,7 @@ from argus_cortex.moderation.singguard import to_result
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from argus_retina import singguard
+from argus_retina import sidecar, singguard
 from argus_retina.sidecar import Resident, create_app
 
 
@@ -324,7 +324,7 @@ def test_the_lease_footprint_is_the_manifests_and_comes_from_the_hosts_coordinat
 
     import argus_cortex.gpu
 
-    monkeypatch.setattr(singguard, "_coordinator", None)
+    monkeypatch.setattr(sidecar, "_coordinator", None)
     monkeypatch.setattr(argus_cortex.gpu, "coordinator_from_env", Coordinator)
     with singguard.lease():
         pass
@@ -494,8 +494,6 @@ def test_bad_files_are_gone_before_the_fetch(pinned, tmp_path, monkeypatch):
 
 def test_an_oversized_check_body_is_a_413_before_it_is_read_whole(monkeypatch):
     """image_base64's own limit is checked only after the JSON has been read and parsed."""
-    from argus_retina import sidecar
-
     monkeypatch.setattr(singguard, "check", lambda *_: pytest.fail("the check ran"))
     sent = 0
 

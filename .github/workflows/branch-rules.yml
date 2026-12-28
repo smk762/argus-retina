@@ -1,0 +1,18 @@
+name: Branch rules
+# CLAUDE.md "Branches": feature PRs target dev, only the release PR (from dev) targets main, and main is never ahead
+# of dev.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]  # edited: a PR retargeted onto main is checked again
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  branch-rules:
+    permissions:
+      contents: read
+    uses: smk762/argus-ci/.github/workflows/branch-rules.yml@0c81df89e7b32c9f5f852e0219a509ff81d7998f # v1.6.0

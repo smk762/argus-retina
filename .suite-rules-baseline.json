@@ -1,0 +1,82 @@
+{
+ "version": 1,
+ "tools": {
+  "ruff": "0.15.16",
+  "semgrep": "1.188.0",
+  "pyyaml": "6.0.4"
+ },
+ "rules": [
+  "admin-fail-open",
+  "agent-instruction-owners",
+  "agpl-import",
+  "blocking-in-async",
+  "compose-loopback",
+  "cortex-copy",
+  "cortex-fs-copy",
+  "cortex-private-import",
+  "cortex-read-copy",
+  "cortex-util-copy",
+  "credential-plain-http",
+  "data-path-join",
+  "dockerfile-user-copy",
+  "entrypoints-on-top",
+  "handler-scans-all",
+  "handrolled-health",
+  "http-middleware",
+  "inline-atomic-write",
+  "insightface-import",
+  "inter-path-join",
+  "jsonl-splitlines",
+  "missing-timeout",
+  "model-call-bypass",
+  "peer-url-fallback",
+  "predictable-tmp",
+  "request-path-to-fs",
+  "request-url-outbound",
+  "service-peer-label",
+  "sibling-checkout-read",
+  "silent-except",
+  "subprocess-timeout",
+  "token-compare",
+  "unbounded-read",
+  "urllib-scheme-allowlist"
+ ],
+ "entries": [
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_images.py",
+   "text": "assert env_sets(text, \"ARGUS_RETINA_COMMIT\", \"${COMMIT}\") and last_is(text, \"USER\", r\"USER\\s+retina\")",
+   "count": 2
+  },
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_images.py",
+   "text": "assert last_is(text, \"USER\", r\"USER\\s+retina\")",
+   "count": 1
+  },
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_images.py",
+   "text": "assert not has(text, r\"USER\\s+retina\") and not has(text, r\"VOLUME\\s+/models/insightface\")",
+   "count": 1
+  },
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_images.py",
+   "text": "assert not has(text, r\"USER\\s+retina\")",
+   "count": 1
+  },
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_images.py",
+   "text": "assert not last_is(\"FROM x\\n\", \"USER\", r\"USER\\s+retina\")",
+   "count": 1
+  },
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_images.py",
+   "text": "assert not last_is(text, \"USER\", r\"USER\\s+retina\") and last_is(text, \"USER\", r\"USER\\s+root\")",
+   "count": 1
+  }
+ ]
+}

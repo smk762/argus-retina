@@ -242,6 +242,34 @@ def test_agpl_imports_are_marked_as_served_over_http_from_an_agpl_repo(module):
     assert imports and all("# nosemgrep: agpl-import - " in ln for ln in imports)
 
 
+def pypi_mentions(workflow: str) -> list[str]:
+    """The lines of a workflow, its comments dropped, that publish to PyPI (an action, an index URL or a command)."""
+    text = yaml.safe_dump(yaml.safe_load(workflow), width=10**6)
+    return [
+        ln.strip()
+        for ln in text.splitlines()
+        if re.search(r"pypi|\b(uv|hatch|flit|poetry) publish|\btwine\b", ln, re.I)
+    ]
+
+
+def test_nothing_copier_update_brings_back_is_here():
+    """The template is MIT, releases to PyPI and has one root Dockerfile: CLAUDE.md says to reject those hunks."""
+    licence = (ROOT / "LICENSE").read_text()
+    assert licence.split("\n", 1)[0].strip() == "GNU AFFERO GENERAL PUBLIC LICENSE" and "MIT License" not in licence
+    assert not (ROOT / "Dockerfile").exists()
+    workflows = [p for p in (ROOT / ".github" / "workflows").iterdir() if p.suffix in (".yml", ".yaml")]
+    assert workflows
+    assert {p.name: found for p in workflows if (found := pypi_mentions(p.read_text()))} == {}
+
+
+@pytest.mark.parametrize(
+    "step", ["uses: pypa/gh-action-pypi-publish@release/v1", "run: uv publish", "run: twine upload dist/*"]
+)
+def test_a_pypi_publish_step_is_seen_and_a_comment_is_not(step):
+    assert pypi_mentions(f"jobs: {{a: {{steps: [{{{step}}}]}}}}")
+    assert not pypi_mentions("# Nothing goes to PyPI\njobs: {a: {steps: [{run: make}]}}")
+
+
 def test_the_watermark_weights_for_a_local_mount_are_pinned_to_a_space_commit_and_checksum():
     make = (ROOT / "Makefile").read_text()
     assert re.search(r"joycaption-watermark-detection/resolve/[0-9a-f]{40}/yolo11x-train28-best\.pt", make)

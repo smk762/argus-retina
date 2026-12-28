@@ -49,7 +49,7 @@ Decided on cortex#88. The servers import AGPL code (`nudenet`, and `ultralytics`
 In: stateless perception models with no policy. Out:
 - Thresholds, verdicts, selection: those belong to the stages (curator, darkroom, proof...).
 - Image generation: darkroom fronts it, and voluptas hosts ComfyUI and diffusers.
-- LLMs, speech and embeddings: agent-composer hosts them.
+- LLMs and embeddings: agent-composer hosts them. Speech: argus-echo.
 
 ## Plan (from cortex#88)
 
@@ -98,7 +98,7 @@ make format    # ruff format + --fix
 - A setting is declared in `declared.py` and read through it; after a change, regenerate `.env.example` (its header has
   the command). Never set one in a Dockerfile's `ENV`. What describes one container stays on `os.environ`, with a comment.
 - Every image installs argus-cortex: the CPU images with no extras (pydantic only), the GPU images pinned exactly with `remote,gpu,yaml` in their `requirements.txt`. Anything behind a cortex extra (httpx, NVML, PyYAML) stays a lazy import in the GPU paths.
-- Detector images run on the CPU unless they say otherwise. SingGuard and faces are the GPU images: `Resident(device="gpu")`, the admin routes, and a `gpu-tenant.yaml` resident with `unload_path`/`warm_path` (no `evict_path`: neither has a CPU stage). Both pass their `coordinator()` to `create_app`, which registers the manifest with argus-iris for the server's lifetime; the leases and the registration share that one coordinator.
+- Detector images run on the CPU unless they say otherwise. SingGuard and faces are the GPU images: `Resident(device="gpu")`, the admin routes, and a `gpu-tenant.yaml` resident with `unload_path`/`warm_path` (no `evict_path`: neither has a CPU stage). Both pass `sidecar.host_coordinator` to `create_app`, which registers the manifest with argus-iris for the server's lifetime; the leases and the registration share that one coordinator.
 - SingGuard's caller text and policy go through `guard.neutralize` before the chat template (the tokenizer turns a written `<|im_end|>` into the control token). Do the same for any new text field.
 
 ## CI / release
@@ -112,6 +112,5 @@ No check fully covers these; rely on review. Enforced rows are in [INVARIANTS.md
 | Never | Enforced by |
 |---|---|
 | A retina module is published for other repos to import, or `argus_cortex.moderation`'s clients import from here | No check here: the release has no PyPI job (`release.yml`), and nothing scans the callers |
-| `copier update`'s MIT `LICENSE`, PyPI release or root Dockerfile is accepted | **Partial**: `test_images::test_agpl_imports_are_marked_as_served_over_http_from_an_agpl_repo` catches the `pyproject.toml` licence; nothing checks `LICENSE` or the workflows |
 | A version is hand-edited | Structural (`hatch-vcs`; `_version.py` is generated and gitignored), not a check |
 | A new `Resident` info key takes one of `ServiceHealth`'s field names | **Partial**: `test_sidecar::test_health_is_also_cortex_service_health_and_keeps_every_field_it_had` pins today's keys; nothing refuses a new clashing one |

@@ -1,0 +1,17 @@
+name: Suite
+# argus-ci's suite check: this repo's row in argus-cortex's SUITE.md, its ADRs, and SHA-pinned actions.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    permissions:
+      contents: read
+    uses: smk762/argus-ci/.github/workflows/suite-check.yml@0c81df89e7b32c9f5f852e0219a509ff81d7998f # v1.6.0

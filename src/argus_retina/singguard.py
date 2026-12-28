@@ -37,7 +37,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from argus_retina import declared, guard
-from argus_retina.sidecar import NotReady, Resident, capped_route, configure_logging, create_app, lock_warning
+from argus_retina.sidecar import NotReady, Resident, configure_logging, create_app, host_coordinator, lock_warning
 
 MODEL_ID = "inclusionAI/SingGuard-4b"  # was inclusionAI/Sing-Guard-4b; the old name redirects
 # The Hub commit (head since 2026-06-23, as argus-cull pinned it) and each file's sha256 at it. The files are what
@@ -96,6 +96,7 @@ FOOTPRINT_MB = {"4bit": (6000, 3600), "bf16": (12000, 9000)}
 # Text bounds: every character is prompt tokens on the GPU. A policy runs to a few thousand characters.
 MAX_TEXT = 32_768
 MAX_TURNS = 32
+CHECK_PATH = "/api/guard/check"
 # The whole JSON body, counted as it arrives. The image's base64, and room for every text at its bound with each character
 # written as a \u escape (12 bytes for an emoji).
 MAX_BODY_BYTES = guard.MAX_ENCODED_CHARS + 12 * MAX_TEXT * (MAX_TURNS + 2) + 1024 * 1024
@@ -116,7 +117,7 @@ def _pinned(root: Path, name: str) -> Path:
     """
     if Path(name).name != name:
         raise PathRefused("weights file: is not a plain file name")
-    return root / name
+    return root / name  # nosemgrep: inter-path-join *name* is one of FILES, a constant
 
 
 def verify(root: Path) -> list[str]:
@@ -245,26 +246,10 @@ def load() -> Guard:
     return Guard(model, processor, torch)
 
 
-_coordinator: Any = None
-# The startup load's thread (the lease) and the lifespan (the registration) both ask for it: build it once.
-_coordinator_lock = threading.Lock()
-
-
-def coordinator() -> Any:
-    """The host's GPU coordinator, built once: the leases and the broker registration share it."""
-    global _coordinator
-    with _coordinator_lock:
-        if _coordinator is None:
-            from argus_cortex.gpu import coordinator_from_env  # noqa: PLC0415 - in the singguard image
-
-            _coordinator = coordinator_from_env()
-        return _coordinator
-
-
 def lease() -> Any:
     """A ``guard`` lease from the host's GPU coordinator, made on first use (the broker client is built once)."""
     vram_mb, model_mb = FOOTPRINT_MB[QUANT]
-    return coordinator().lease(
+    return host_coordinator().lease(
         caller="argus-retina-singguard", min_vram_mb=vram_mb, model_mb=model_mb, kind="guard", priority="interactive"
     )
 
@@ -392,6 +377,6 @@ configure_logging()
 # The suite file behind the environment, as cortex reads the same ARGUS_GPU_* settings (argus_cortex.settings).
 if (_lock_problem := lock_warning(settings.environ)) is not None:
     resident.log.warning("%s", _lock_problem)
-app = create_app(resident, infer=False, coordinator=coordinator)
+app = create_app(resident, infer=False, coordinator=host_coordinator, body_caps={CHECK_PATH: MAX_BODY_BYTES})
 # A sync route: FastAPI runs it on the threadpool, so a generation never blocks /health on the event loop.
-app.router.add_api_route("/api/guard/check", check, methods=["POST"], route_class_override=capped_route(MAX_BODY_BYTES))
+app.add_api_route(CHECK_PATH, check, methods=["POST"])
