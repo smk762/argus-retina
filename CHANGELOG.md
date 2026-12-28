@@ -5,6 +5,8 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-28
+
 ### Changed
 
 - **The request body cap is argus-cortex's `BodyCap`** (#98) instead of our own. The limits are the same. A body whose `Content-Length` is over the cap is now refused before any of it is read, also while the model loads (a `413` where it was a `503`), the `413` closes the connection, and a malformed `Content-Length` is a `400`.
