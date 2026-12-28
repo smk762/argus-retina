@@ -271,7 +271,7 @@ def load() -> Any:
     if not MIVOLO.is_file():
         raise FileNotFoundError(f"MiVOLO model not found: {MIVOLO}")
     import onnxruntime as ort  # noqa: PLC0415 - in the faces image
-    from insightface.app import FaceAnalysis  # noqa: PLC0415 - in the faces image
+    from insightface.app import FaceAnalysis  # noqa: PLC0415  # nosemgrep: insightface-import the faces server itself
 
     providers = _providers()
     app = FaceAnalysis(name=PACK, root=str(ROOT), providers=providers, allowed_modules=list(MODULES))

@@ -116,7 +116,7 @@ def _pinned(root: Path, name: str) -> Path:
     """
     if Path(name).name != name:
         raise PathRefused("weights file: is not a plain file name")
-    return root / name
+    return root / name  # nosemgrep: inter-path-join *name* is one of FILES, a constant
 
 
 def verify(root: Path) -> list[str]:
