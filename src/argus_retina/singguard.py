@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from argus_cortex import settings
-from argus_cortex.fs import PathRefused
+from argus_cortex.fs import safe_name
 from argus_cortex.hashing import sha256_cached
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -115,9 +115,8 @@ def _pinned(root: Path, name: str) -> Path:
     A symlink there is left unresolved. A volume seeded from a Hub cache links each file to a blob elsewhere, and the
     sha256 decides whether what it points at is used; removing a bad one removes the link, not its target.
     """
-    if Path(name).name != name:
-        raise PathRefused("weights file: is not a plain file name")
-    return root / name  # nosemgrep: inter-path-join *name* is one of FILES, a constant
+    name = safe_name(name, label="weights file")
+    return root / name  # nosemgrep: inter-path-join *name* is validated by safe_name
 
 
 def verify(root: Path) -> list[str]:
@@ -129,7 +128,11 @@ def verify(root: Path) -> list[str]:
     bad = []
     for name, want in FILES.items():
         path = _pinned(root, name)
-        if not path.is_file() or sha256_cached(path) != want:
+        try:
+            ok = path.is_file() and sha256_cached(path) == want
+        except OSError:
+            ok = False
+        if not ok:
             bad.append(name)
     return bad
 
@@ -171,7 +174,6 @@ def weights(base: Path = DIR) -> Path:
     """
     root = base / REVISION
     if not verify(root):
-        _record(root)
         return root
     with _serialize_fetch(base):
         bad = verify(root)
