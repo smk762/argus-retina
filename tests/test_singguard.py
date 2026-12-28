@@ -10,11 +10,13 @@ import contextlib
 import hashlib
 import importlib
 import io
+import json
 import os
 import sys
 import threading
 import time
 import types
+from typing import Any
 
 import pytest
 from argus_cortex.fs import PathRefused
@@ -492,24 +494,84 @@ def test_bad_files_are_gone_before_the_fetch(pinned, tmp_path, monkeypatch):
     assert there == ["config.json"]
 
 
-def test_an_oversized_check_body_is_a_413_before_it_is_read_whole(monkeypatch):
+async def test_an_oversized_check_body_is_a_413_before_it_is_read_whole(monkeypatch):
     """image_base64's own limit is checked only after the JSON has been read and parsed."""
     from argus_retina import sidecar
 
     monkeypatch.setattr(singguard, "check", lambda *_: pytest.fail("the check ran"))
+    chunk_size = 1 << 20
+    total_chunks = singguard.MAX_BODY_BYTES // chunk_size + 4
+    chunks = [b'{"image_base64": "'] + [b"A" * chunk_size] * total_chunks + [b'"}']
     sent = 0
+    responses: list[dict[str, Any]] = []
 
-    def body():
+    async def receive() -> dict[str, Any]:
         nonlocal sent
-        yield b'{"image_base64": "'
-        for _ in range(singguard.MAX_BODY_BYTES // (1 << 20) + 2):
-            sent += 1
-            yield b"A" * (1 << 20)
-        yield b'"}'
+        body = chunks[sent] if sent < len(chunks) else b""
+        sent += 1
+        return {"type": "http.request", "body": body, "more_body": sent < len(chunks)}
 
-    r = TestClient(singguard.app).post("/api/guard/check", content=body(), headers={"content-type": "application/json"})
-    assert r.status_code == 413 and str(singguard.MAX_BODY_BYTES) in r.json()["detail"]
+    async def send(message: dict[str, Any]) -> None:
+        responses.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/guard/check",
+        "raw_path": b"/api/guard/check",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    await singguard.app(scope, receive, send)
+    start = next(m for m in responses if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in responses if m["type"] == "http.response.body")
+    assert start["status"] == 413 and str(singguard.MAX_BODY_BYTES) in json.loads(body)["detail"]
+    assert sent < len(chunks)
     assert sidecar.MAX_BODY_BYTES != singguard.MAX_BODY_BYTES
+
+
+def test_pinned_refuses_dotdot_and_empty_names(tmp_path):
+    for bad_name in ("..", ".", "", "../secret"):
+        with pytest.raises(PathRefused):
+            singguard._pinned(tmp_path, bad_name)
+
+
+def test_verify_reports_read_errors_as_bad_files(pinned, tmp_path, monkeypatch):
+    root = singguard.weights(tmp_path)
+    real = singguard.sha256_cached
+
+    def vanish_then_hash(path):
+        if path.name == "config.json":
+            path.unlink()
+        return real(path)
+
+    monkeypatch.setattr(singguard, "sha256_cached", vanish_then_hash)
+    assert singguard.verify(root) == ["config.json"]
+
+
+def test_verified_weights_fast_path_does_not_write_marker(pinned, tmp_path):
+    _, downloads = pinned
+    root = singguard.weights(tmp_path)
+    (root / singguard.VERIFIED).unlink()
+    assert singguard.weights(tmp_path) == root and len(downloads) == 1
+    assert not (root / singguard.VERIFIED).exists()
+
+
+def test_a_non_searchable_lock_dir_is_reported_not_raised(tmp_path):
+    locked = tmp_path / "no-search"
+    locked.mkdir()
+    locked.chmod(0o000)
+    try:
+        if os.access(locked, os.X_OK):
+            pytest.skip("running as root: every directory is searchable")
+        for path in (locked / "argus-gpu.lock", locked / "sub" / "argus-gpu.lock"):
+            warning = singguard.lock_warning({"ARGUS_GPU_COORDINATOR": "lease", "ARGUS_GPU_LEASE_PATH": str(path)})
+            assert warning is not None and str(path) in warning and "3770" in warning
+    finally:
+        locked.chmod(0o755)
 
 
 def test_the_body_cap_admits_every_text_and_image_at_its_own_limit():
