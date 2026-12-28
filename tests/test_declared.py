@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -215,3 +216,90 @@ def test_compose_passes_the_lock_and_plain_http_switches_to_both_gpu_servers():
         env = services[service]["environment"]
         for name in ("ARGUS_GPU_ALLOW_OPEN_LOCK_DIR", "ARGUS_PLAIN_HTTP_KEY_HOSTS"):
             assert f"{name}=${{{name}:-}}" in env
+
+
+# What src/ may read outside the declared settings, by module: declared.py's docstring says why. ``*`` is the whole
+# environment handed on, not one variable: lock_warning's, whose own reads are checked by name.
+UNDECLARED_READS = {
+    ("sidecar", "ARGUS_RETINA_COMMIT"),
+    ("sidecar", "UVICORN_HOST"),
+    ("sidecar", "OPENCV_IO_MAX_IMAGE_PIXELS"),  # set, from MAX_PIXELS, for cv2
+    ("sidecar", "*"),
+    ("singguard", "*"),
+    ("faces", "*"),
+    ("healthcheck", "PORT"),
+}
+_ENV_NAME = re.compile(r"[A-Z][A-Z0-9]*(_[A-Z0-9]+)*")
+
+
+def env_reads(source: str) -> set[str]:
+    """Every environment variable *source* names, and ``*`` for an environment used whole or by a computed name.
+
+    A variable is what ``environ`` or ``getenv`` (however imported) is asked for, and any other mapping's
+    ``get("UPPER_CASE")`` or ``["UPPER_CASE"]``: an environment passed as an argument, or ``settings.get``.
+    """
+    tree = ast.parse(source)
+    constants = {
+        target.id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+
+    def named(node: ast.expr | None) -> str | None:
+        found = constants.get(node.id) if isinstance(node, ast.Name) else getattr(node, "value", None)
+        return found if isinstance(found, str) and _ENV_NAME.fullmatch(found) else None
+
+    def is_env(node: ast.AST) -> bool:
+        name = node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", None)
+        return name in ("environ", "environb", "getenv", "getenvb")
+
+    found: set[str] = set()
+    resolved: set[int] = set()  # the environ and getenv nodes whose variable is known
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript):
+            source_node, key = node.value, node.slice
+        elif isinstance(node, ast.Call) and node.args:
+            by_method = isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "pop", "setdefault")
+            source_node, key = node.func.value if by_method else node.func, node.args[0]
+            if not by_method and not is_env(source_node):
+                continue
+        else:
+            continue
+        if (name := named(key)) is not None:
+            found.add(name)
+            resolved.add(id(source_node))
+    if any(is_env(node) and id(node) not in resolved for node in ast.walk(tree)):
+        found.add("*")
+    if any(
+        isinstance(n, ast.ImportFrom) and any(a.asname and is_env(ast.Name(a.name)) for a in n.names)
+        for n in ast.walk(tree)
+    ):
+        found.add("*")  # renamed on import: its reads can't be followed
+    return found
+
+
+def test_src_reads_no_environment_variable_that_is_not_declared():
+    reads = {(p.stem, name) for p in (ROOT / "src" / "argus_retina").glob("*.py") for name in env_reads(p.read_text())}
+    assert {(module, name) for module, name in reads if name not in NAMES} == UNDECLARED_READS
+
+
+@pytest.mark.parametrize(
+    ("source", "want"),
+    [
+        ('os.environ.get("NEW_KNOB", "1")', {"NEW_KNOB"}),
+        ('os.environ["NEW_KNOB"]', {"NEW_KNOB"}),
+        ('os.getenv("NEW_KNOB")', {"NEW_KNOB"}),
+        ('from os import environ\nenviron["NEW_KNOB"]', {"NEW_KNOB"}),
+        ('from os import environ as e\ne["NEW_KNOB"]', {"NEW_KNOB", "*"}),
+        ('KNOB = "NEW_KNOB"\nos.environ.get(KNOB)', {"NEW_KNOB"}),
+        ('settings.get("NEW_KNOB")', {"NEW_KNOB"}),
+        ("os.environ.get(name)", {"*"}),
+        ("dict(os.environ)", {"*"}),
+        ('"NEW_KNOB" in os.environ', {"*"}),
+        ('body.get("model")', set()),
+    ],
+)
+def test_env_reads_sees_every_way_to_read_a_variable(source, want):
+    assert env_reads(source) == want
