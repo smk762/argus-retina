@@ -4,7 +4,7 @@
 ``{"prediction": [[{"class", "score", "box": [x, y, w, h]}, ...], ...], "success": true}``, one list per image
 in field order. ``argus_cortex.moderation`` parses it. Every multipart route answers 413 to more than
 ``MAX_IMAGE_PARTS`` file parts, a part over ``MAX_PART_BYTES``, images over ``MAX_UPLOAD_BYTES`` together, or a
-request body over ``MAX_BODY_BYTES``; a JSON route caps its body with ``capped_route``.
+request body over ``MAX_BODY_BYTES`` (cortex's ``BodyCap``; a JSON route has its own cap, ``create_app``'s *body_caps*).
 
 ``GET /health`` answers argus-cortex's ``ResidentHealth`` (``model_state``, ``busy``, ``idle_s``), plus what the
 image runs (``model`` and whatever else it names, e.g. ``resolution``, which ``NudeNetClient.info()`` reads), and
@@ -51,11 +51,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from argus_cortex.gpu_wire import PRIORITY_CLASSES, RESIDENT_VERSION
+from argus_cortex.server import BodyCap
 from argus_cortex.service import DependencyCheck, install_health
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 
 import argus_retina
 from argus_retina import declared
@@ -67,13 +67,12 @@ __all__ = [
     "NotReady",
     "Resident",
     "UnreadableImage",
-    "capped_route",
     "create_app",
     "decode_all",
     "decode_bgr",
     "form_images",
+    "host_coordinator",
     "lock_warning",
-    "upload_form",
 ]
 
 Detect = Callable[[list[bytes]], list[list[dict[str, Any]]]]
@@ -105,8 +104,9 @@ os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(MAX_PIXELS)
 MAX_IMAGE_PARTS = 32
 MAX_PART_BYTES = 32 * 1024 * 1024
 MAX_UPLOAD_BYTES = 128 * 1024 * 1024
-# The whole request body, counted as it arrives, so upload_form's parser never holds or spools more. The extra
-# MiB is room for the multipart boundaries and part headers around a full batch.
+# The whole request body, counted as it arrives (create_app's BodyCap). Starlette parses the whole form before
+# form_images sees a part, keeping text fields in memory and spooling large files to disk with no total limit, so the
+# part caps alone don't bound an upload. The extra MiB is room for the multipart boundaries and part headers.
 MAX_BODY_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
 _READ_CHUNK = 1024 * 1024
 
@@ -264,45 +264,6 @@ class Busy(RuntimeError):
 
 class NotReady(RuntimeError):
     """The model is loading or failed to load (503)."""
-
-
-def capped(request: Request, limit: int) -> Request:
-    """*request* with its body refused (413) once more than *limit* bytes arrive, before the rest is read."""
-    received = 0
-
-    async def receive() -> Any:
-        nonlocal received
-        message = await request.receive()
-        received += len(message.get("body", b""))
-        if received > limit:
-            raise HTTPException(status_code=413, detail=f"request body over {limit} bytes")
-        return message
-
-    return Request(request.scope, receive)
-
-
-def upload_form(request: Request) -> Any:
-    """``request.form()`` with the body capped at ``MAX_BODY_BYTES``: 413 before the rest is read.
-
-    Starlette parses the whole body before ``form_images`` sees a part, keeping text fields in memory and spooling
-    large files to disk with no total limit, so the part caps alone don't bound an upload.
-    """
-    return capped(request, MAX_BODY_BYTES).form()
-
-
-def capped_route(limit: int) -> type[APIRoute]:
-    """A route class (``route_class_override``) for a JSON route, whose body FastAPI would otherwise read whole."""
-
-    class CappedRoute(APIRoute):
-        def get_route_handler(self) -> Callable[[Request], Any]:
-            handler = super().get_route_handler()
-
-            async def handle(request: Request) -> Any:
-                return await handler(capped(request, limit))
-
-            return handle
-
-    return CappedRoute
 
 
 async def _read_part(item: Any, limit: int) -> bytes:
@@ -644,6 +605,22 @@ class Resident:
         return {"resident_version": "1.0", "status": "ok", "model_state": self.state, "unloaded": unloaded}
 
 
+_coordinator: Any = None
+# The startup load's thread (the lease) and the lifespan (the registration) both ask for it: build it once.
+_coordinator_lock = threading.Lock()
+
+
+def host_coordinator() -> Any:
+    """The host's GPU coordinator, built once: a GPU image's leases and its broker registration share it."""
+    global _coordinator
+    with _coordinator_lock:
+        if _coordinator is None:
+            from argus_cortex.gpu import coordinator_from_env  # noqa: PLC0415 - in the GPU images
+
+            _coordinator = coordinator_from_env()
+        return _coordinator
+
+
 def coordinator_or_none(build: Callable[[], Any], log: logging.Logger) -> Any:
     """*build()*, the host's GPU coordinator, or None (logged) when the settings can't make one."""
     try:
@@ -659,6 +636,7 @@ def create_app(
     load: bool = True,
     infer: bool = True,
     coordinator: Callable[[], Any] | None = None,
+    body_caps: Mapping[str, int] | None = None,
 ) -> FastAPI:
     """The FastAPI app around *resident*. ``load=False`` leaves loading to the caller (tests).
 
@@ -670,6 +648,8 @@ def create_app(
     signed off at shutdown), so the broker knows the resident before the first request and gets the admin token for
     ``/admin/*``. Nothing happens unless that coordinator is the broker (``ARGUS_GPU_BROKER_URL``), and a broker
     that is down never delays startup.
+
+    *body_caps* is the largest request body, in bytes, of each path that doesn't take ``MAX_BODY_BYTES``.
     """
 
     @asynccontextmanager
@@ -688,6 +668,7 @@ def create_app(
             yield
 
     app = FastAPI(title=f"argus-retina {resident.name}", version=argus_retina.__version__, lifespan=lifespan)
+    app.add_middleware(BodyCap, max_bytes=lambda: MAX_BODY_BYTES, path_caps=body_caps)
 
     def own_fields() -> dict[str, Any]:
         body = resident.health()
@@ -719,7 +700,7 @@ def create_app(
             if not resident.accepting:
                 raise HTTPException(status_code=503, detail=f"{resident.name} is {resident.state}")
             priority = request_priority(request)
-            async with upload_form(request) as form:  # closes the spooled upload files
+            async with request.form() as form:  # closes the spooled upload files
                 images = await form_images(form)
             if not images:
                 raise HTTPException(status_code=400, detail="expected multipart image fields (f1, ...)")
