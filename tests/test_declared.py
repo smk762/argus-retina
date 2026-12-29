@@ -251,15 +251,27 @@ def env_reads(source: str) -> set[str]:
         found = constants.get(node.id) if isinstance(node, ast.Name) else getattr(node, "value", None)
         return found if isinstance(found, str) and _ENV_NAME.fullmatch(found) else None
 
+    environ_aliases = {
+        alias.asname
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "os"
+        for alias in node.names
+        if alias.name in ("environ", "environb", "getenv", "getenvb") and alias.asname
+    }
+
     def is_env(node: ast.AST) -> bool:
         name = node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", None)
-        return name in ("environ", "environb", "getenv", "getenvb")
+        return name in ("environ", "environb", "getenv", "getenvb") or name in environ_aliases
 
     found: set[str] = set()
     resolved: set[int] = set()  # the environ and getenv nodes whose variable is known
     for node in ast.walk(tree):
         if isinstance(node, ast.Subscript):
             source_node, key = node.value, node.slice
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.In):
+            source_node, key = node.comparators[0], node.left
+            if not is_env(source_node):
+                continue
         elif isinstance(node, ast.Call) and node.args:
             by_method = isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "pop", "setdefault")
             source_node, key = node.func.value if by_method else node.func, node.args[0]
@@ -272,11 +284,6 @@ def env_reads(source: str) -> set[str]:
             resolved.add(id(source_node))
     if any(is_env(node) and id(node) not in resolved for node in ast.walk(tree)):
         found.add("*")
-    if any(
-        isinstance(n, ast.ImportFrom) and any(a.asname and is_env(ast.Name(a.name)) for a in n.names)
-        for n in ast.walk(tree)
-    ):
-        found.add("*")  # renamed on import: its reads can't be followed
     return found
 
 
@@ -292,12 +299,12 @@ def test_src_reads_no_environment_variable_that_is_not_declared():
         ('os.environ["NEW_KNOB"]', {"NEW_KNOB"}),
         ('os.getenv("NEW_KNOB")', {"NEW_KNOB"}),
         ('from os import environ\nenviron["NEW_KNOB"]', {"NEW_KNOB"}),
-        ('from os import environ as e\ne["NEW_KNOB"]', {"NEW_KNOB", "*"}),
+        ('from os import environ as e\ne["NEW_KNOB"]', {"NEW_KNOB"}),
         ('KNOB = "NEW_KNOB"\nos.environ.get(KNOB)', {"NEW_KNOB"}),
         ('settings.get("NEW_KNOB")', {"NEW_KNOB"}),
         ("os.environ.get(name)", {"*"}),
         ("dict(os.environ)", {"*"}),
-        ('"NEW_KNOB" in os.environ', {"*"}),
+        ('"NEW_KNOB" in os.environ', {"NEW_KNOB"}),
         ('body.get("model")', set()),
     ],
 )
