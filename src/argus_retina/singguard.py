@@ -249,7 +249,7 @@ def load() -> Guard:
 
 
 def lease() -> Any:
-    """A ``guard`` lease from the host's GPU coordinator, made on first use (the broker client is built once)."""
+    """A new ``guard`` lease per call, held by ``Resident`` for one load or request. The coordinator is shared."""
     vram_mb, model_mb = FOOTPRINT_MB[QUANT]
     return host_coordinator().lease(
         caller="argus-retina-singguard", min_vram_mb=vram_mb, model_mb=model_mb, kind="guard", priority="interactive"
