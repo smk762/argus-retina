@@ -289,7 +289,7 @@ def load() -> Any:
 
 
 def lease() -> Any:
-    """A ``faces`` lease from the host's GPU coordinator, built once."""
+    """A new ``faces`` lease per call, held by ``Resident`` for one load or request. The coordinator is shared."""
     return host_coordinator().lease(
         caller="argus-retina-faces",
         min_vram_mb=VRAM_MB,
