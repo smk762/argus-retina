@@ -287,9 +287,26 @@ def env_reads(source: str) -> set[str]:
     return found
 
 
+def _src_env_reads(package: Path) -> set[tuple[str, str]]:
+    return {
+        (p.relative_to(package).with_suffix("").as_posix(), name)
+        for p in package.rglob("*.py")
+        for name in env_reads(p.read_text())
+    }
+
+
 def test_src_reads_no_environment_variable_that_is_not_declared():
-    reads = {(p.stem, name) for p in (ROOT / "src" / "argus_retina").glob("*.py") for name in env_reads(p.read_text())}
+    reads = _src_env_reads(ROOT / "src" / "argus_retina")
     assert {(module, name) for module, name in reads if name not in NAMES} == UNDECLARED_READS
+
+
+def test_src_env_reads_includes_nested_modules(tmp_path):
+    package = tmp_path / "argus_retina"
+    nested = package / "detectors"
+    nested.mkdir(parents=True)
+    (nested / "model.py").write_text('import os\nos.environ["NESTED_KNOB"]\n')
+
+    assert _src_env_reads(package) == {("detectors/model", "NESTED_KNOB")}
 
 
 @pytest.mark.parametrize(
