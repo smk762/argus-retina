@@ -417,7 +417,7 @@ def test_a_writable_lock_dir_or_an_existing_lock_file_is_fine(tmp_path):
 
 @pytest.mark.parametrize("module", ["singguard", "faces"])
 def test_a_lock_dir_every_user_can_write_is_named_at_startup(tmp_path, module):
-    """cortex refuses every lease there, even when the lock file is already in it, unless the cutover switch is on."""
+    """cortex refuses every lease there, even when the lock file is already in it. The old cutover switch is gone."""
     warn = importlib.import_module(f"argus_retina.{module}").lock_warning
     lock = tmp_path / "open" / "argus-gpu.lock"
     lock.parent.mkdir()
@@ -426,7 +426,7 @@ def test_a_lock_dir_every_user_can_write_is_named_at_startup(tmp_path, module):
     for _ in range(2):
         warning = warn(env)
         assert warning is not None and str(lock) in warning and "every local user" in warning
-        assert warn({**env, "ARGUS_GPU_ALLOW_OPEN_LOCK_DIR": "1"}) is None
+        assert warn({**env, "ARGUS_GPU_ALLOW_OPEN_LOCK_DIR": "1"}) == warning
         lock.touch()
     assert warn({}) is None  # no leases, nothing to say
 

@@ -775,9 +775,8 @@ def lock_warning(env: Mapping[str, str] = os.environ) -> str | None:
 
         path = default_lock_path()
     lock = Path(path)
-    allowed = env.get("ARGUS_GPU_ALLOW_OPEN_LOCK_DIR", "").strip().lower() in ("1", "true", "yes", "on")
     try:
-        if not allowed and lock.parent.is_dir() and lock.parent.stat().st_mode & stat.S_IWOTH:
+        if lock.parent.is_dir() and lock.parent.stat().st_mode & stat.S_IWOTH:
             problem = "is in a directory every local user can write"
         elif lock.parent.is_dir() and not os.access(lock.parent, os.X_OK):
             problem = f"can't be reached by uid {os.getuid()} (its directory isn't searchable)"

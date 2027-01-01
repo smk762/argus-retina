@@ -249,13 +249,6 @@ GPU_LEASE_TIMEOUT_S = Setting(
     "ARGUS_GPU_LEASE_TIMEOUT_S", "Seconds to wait for a lease.", example="300", section=_SHARED
 )
 
-GPU_ALLOW_OPEN_LOCK_DIR = Setting(
-    "ARGUS_GPU_ALLOW_OPEN_LOCK_DIR",
-    "1 keeps a lock directory every local user can write (the old /tmp/argus-gpu) working, with a warning, while a\n"
-    "host's services move. Unset: a lease there is refused.",
-    example="1",
-    section=_SHARED,
-)
 PLAIN_HTTP_KEY_HOSTS = Setting(
     "ARGUS_PLAIN_HTTP_KEY_HOSTS",
     "host:port pairs, comma-separated, that may be sent a token over plain http. Unset: a broker on http:// counts as\n"
@@ -298,6 +291,5 @@ SETTINGS: tuple[Setting, ...] = (
     GPU_BROKER_FALLBACK,
     GPU_LEASE_PATH,
     GPU_LEASE_TIMEOUT_S,
-    GPU_ALLOW_OPEN_LOCK_DIR,
     PLAIN_HTTP_KEY_HOSTS,
 )
