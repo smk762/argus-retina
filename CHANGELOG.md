@@ -5,6 +5,10 @@ section here becomes its GitHub Release notes, and the release fails before push
 
 ## [Unreleased]
 
+### Removed
+
+- `ARGUS_GPU_ALLOW_OPEN_LOCK_DIR`. Compose no longer passes it on, so SingGuard and faces get no GPU lease in a lock directory every local user can write to. A host still on `/tmp/argus-gpu` must move to `/run/argus-gpu` first: see "Moving from `/tmp/argus-gpu`" in the README (argus-cortex ADR-0024).
+
 ## [0.5.1] - 2026-12-28
 
 ### Changed

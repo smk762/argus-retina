@@ -209,13 +209,13 @@ def test_composes_host_paths_in_the_suite_file_are_not_the_containers(tmp_path):
     assert read("faces", ["ROOT"], {"ARGUS_ENV_FILE": str(suite)}) == {"ROOT": "/in/container"}
 
 
-def test_compose_passes_the_lock_and_plain_http_switches_to_both_gpu_servers():
-    """Set in .env, as the README says, they do nothing unless compose hands them on."""
+def test_compose_passes_the_plain_http_switch_to_both_gpu_servers_and_no_open_lock_switch():
+    """Set in .env, as the README says, it does nothing unless compose hands it on."""
     services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
     for service in ("singguard", "faces"):
         env = services[service]["environment"]
-        for name in ("ARGUS_GPU_ALLOW_OPEN_LOCK_DIR", "ARGUS_PLAIN_HTTP_KEY_HOSTS"):
-            assert f"{name}=${{{name}:-}}" in env
+        assert "ARGUS_PLAIN_HTTP_KEY_HOSTS=${ARGUS_PLAIN_HTTP_KEY_HOSTS:-}" in env
+        assert not [line for line in env if "ALLOW_OPEN_LOCK_DIR" in line]  # gone: argus-cortex ADR-0024
 
 
 # What src/ may read outside the declared settings, by module: declared.py's docstring says why. ``*`` is the whole
